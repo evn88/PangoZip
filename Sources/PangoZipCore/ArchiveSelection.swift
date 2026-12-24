@@ -5,27 +5,26 @@ public enum ArchiveSelection {
   public static func topLevelPaths(_ paths: [String], entries: [ArchiveEntry]) throws -> [String] {
     guard !paths.isEmpty else { throw ArchiveError.invalidOperation }
     let unique = Set(paths)
-    let explicit = Set(entries.map(\.path))
-    for path in unique {
-      try ArchiveListing.validatePath(path)
-      guard explicit.contains(path) || entries.contains(where: { $0.path.hasPrefix(path + "/") })
-      else {
-        throw ArchiveError.invalidOperation
+    for path in unique { try ArchiveListing.validatePath(path) }
+    var missing = unique.subtracting(entries.lazy.map(\.path))
+    if !missing.isEmpty {
+      // Папка может не иметь своей записи: тогда она существует только в путях вложенных файлов.
+      for entry in entries {
+        for folder in entry.path.enclosingFolders { missing.remove(String(folder)) }
+        if missing.isEmpty { break }
       }
     }
-    return unique.filter { path in
-      let parts = path.split(separator: "/")
-      return !(1..<parts.count).contains {
-        unique.contains(parts.prefix($0).joined(separator: "/"))
-      }
-    }.sorted()
+    guard missing.isEmpty else { throw ArchiveError.invalidOperation }
+    let selection = PathSubtrees(unique)
+    return unique.filter { !selection.containsFolder(of: $0) }.sorted()
   }
 
   /// Возвращает запись и её потомков, включая содержимое синтетической папки.
   public static func entries(for path: String, in entries: [ArchiveEntry]) throws -> [ArchiveEntry]
   {
     try ArchiveListing.validatePath(path)
-    let selected = entries.filter { $0.path == path || $0.path.hasPrefix(path + "/") }
+    let selection = PathSubtrees([path])
+    let selected = entries.filter { selection.contains($0.path) }
     guard !selected.isEmpty else { throw ArchiveError.invalidOperation }
     return selected
   }

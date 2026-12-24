@@ -4,6 +4,8 @@ import XCTest
 @testable import PangoZipCore
 
 final class ArchiveChecksumsTests: XCTestCase, @unchecked Sendable {
+  private static let caseArchive =
+    "UEsDBBQAAAAAAAAAIVDCQSQ1AwAAAAMAAAAFAAAAQS50eHRhYmNQSwMEFAAAAAAAAAAhUCY59MsJAAAACQAAAAUAAABhLnR4dDEyMzQ1Njc4OVBLAQIUAxQAAAAAAAAAIVDCQSQ1AwAAAAMAAAAFAAAAAAAAAAAAAACkAQAAAABBLnR4dFBLAQIUAxQAAAAAAAAAIVAmOfTLCQAAAAkAAAAFAAAAAAAAAAAAAACkASYAAABhLnR4dFBLBQYAAAAAAgACAGYAAABSAAAAAAA="
   private static let abcSHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
   private static let emptySHA256 =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
@@ -108,6 +110,23 @@ final class ArchiveChecksumsTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(folder[1].sha256, Self.emptySHA256)
     // Временные файлы суммы удаляются, архив остаётся неизменным.
     _ = try await service.open(archive)
+    await service.cleanup()
+  }
+
+  /// Вся выборка извлекается одним запуском, но имена, которые различаются только регистром,
+  /// не перезаписывают друг друга.
+  func testChecksumsOfNamesDifferingOnlyByCase() async throws {
+    let directory = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    // ZIP с «A.txt» = "abc" и «a.txt» = "123456789".
+    let bytes = try XCTUnwrap(Data(base64Encoded: Self.caseArchive))
+    let archive = directory.appendingPathComponent("case.zip")
+    try bytes.write(to: archive)
+    let service = ArchiveService(executableURL: engine)
+    let session = try await service.open(archive)
+    let records = try await service.checksums(of: ["A.txt", "a.txt"], in: session)
+    XCTAssertEqual(records.map(\.name), ["A.txt", "a.txt"])
+    XCTAssertEqual(records.map(\.crc32), ["352441C2", "CBF43926"])
     await service.cleanup()
   }
 

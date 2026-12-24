@@ -223,6 +223,54 @@ final class ArchiveEditingTests: XCTestCase, @unchecked Sendable {
     XCTAssertFalse(FileManager.default.fileExists(atPath: secondFile.path))
   }
 
+  /// Архив без расширения меняется на месте: движок не создаёт рядом «backup.zip». Звёздочка в
+  /// имени архива не превращает его в маску, а заблокированный в Finder файл добавляется.
+  func testChangesArchiveWithUnusualNameAndAddsLockedFile() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let locked = root.appendingPathComponent("locked.txt")
+    try Data("locked".utf8).write(to: locked)
+    XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
+    defer { chflags(locked.path, 0) }
+    try run(["a", "-tzip", root.appendingPathComponent("other.zip").path, "docs"], in: root)
+    for name in ["backup", "o*.zip"] {
+      let made = root.appendingPathComponent("made.zip")
+      try run(["a", "-tzip", made.path, "keep.txt"], in: root)
+      let archive = root.appendingPathComponent(name)
+      try FileManager.default.moveItem(at: made, to: archive)
+      let service = ArchiveService(executableURL: engine)
+      var session = try await service.open(archive)
+      XCTAssertEqual(session.entries.map(\.path), ["keep.txt"])
+      session = try await service.add([locked], to: session)
+      XCTAssertEqual(Set(session.entries.map(\.path)), ["keep.txt", "locked.txt"])
+      let reopened = try await service.open(archive)
+      XCTAssertEqual(reopened.entries.count, 2)
+      await service.cleanup()
+    }
+    XCTAssertEqual(
+      Set(try DirectoryNames.list(root.path)),
+      ["backup", "o*.zip", "other.zip", "docs", "keep.txt", "locked.txt"])
+  }
+
+  /// Неверный пароль обнаруживается до записи и не меняет архив.
+  func testWrongPasswordIsReportedBeforeChangingArchive() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for format in ["zip", "7z"] {
+      let archive = root.appendingPathComponent("secret." + format)
+      try run(["a", "-psecret", archive.path, "keep.txt", "docs"], in: root)
+      let original = try Data(contentsOf: archive)
+      let service = ArchiveService(executableURL: engine)
+      let session = try await service.open(archive)
+      let addition = root.appendingPathComponent("docs/original.txt")
+      await expect(.passwordRequired) {
+        _ = try await service.add([addition], to: session, password: "wrong")
+      }
+      XCTAssertEqual(try Data(contentsOf: archive), original)
+      await service.cleanup()
+    }
+  }
+
   /// Проверяет наследование политики шифрования пустого архива.
   func testEmptyEncryptedZipKeepsItsEncryptionPolicyWhenNewFilesAreAdded() async throws {
     let root = try fixture()

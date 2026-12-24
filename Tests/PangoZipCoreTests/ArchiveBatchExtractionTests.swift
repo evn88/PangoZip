@@ -233,6 +233,27 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     await service.cleanup()
   }
 
+  /// Даты и права возвращаются файлам и папкам вместе и по отдельности.
+  func testRestoredAttributesReachDisk() throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let created = Date(timeIntervalSince1970: 1_000_000_000)
+    let modified = Date(timeIntervalSince1970: 1_100_000_000)
+    for name in ["docs/file0", "docs/empty"] {
+      let path = root.appendingPathComponent(name).path
+      try RestoredAttributes(created: created, modified: modified, permissions: 0o500)
+        .apply(to: path)
+      var values = try FileManager.default.attributesOfItem(atPath: path)
+      XCTAssertEqual(values[.creationDate] as? Date, created)
+      XCTAssertEqual(values[.modificationDate] as? Date, modified)
+      XCTAssertEqual(values[.posixPermissions] as? Int, 0o500)
+      try RestoredAttributes(created: nil, modified: nil, permissions: 0o750).apply(to: path)
+      values = try FileManager.default.attributesOfItem(atPath: path)
+      XCTAssertEqual(values[.modificationDate] as? Date, modified)
+      XCTAssertEqual(values[.posixPermissions] as? Int, 0o750)
+    }
+  }
+
   /// Отмена после записи движком остаётся внутри staging и не публикует выбранные корни.
   func testCancellationAfterBatchOutputRemovesPrivateTransaction() async throws {
     let root = try fixture()

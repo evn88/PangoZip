@@ -51,10 +51,8 @@ extension ArchiveService {
     }
     if trashesSources {
       // Вложенный объект уходит в Корзину вместе со своей выбранной папкой.
-      let roots = sources.filter { source in
-        !sources.contains { $0 != source && source.path.hasPrefix($0.path + "/") }
-      }
-      for source in roots {
+      let selection = PathSubtrees(sources.map(\.path))
+      for source in sources where !selection.containsFolder(of: source.path) {
         do {
           try trash(source)
         } catch {

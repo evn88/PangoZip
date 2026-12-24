@@ -12,26 +12,44 @@ struct ArchiveExtractionManifest: Sendable {
     var paths: [String: ArchiveEntry] = [:]
     var normalized: [String: String] = [:]
     var total: UInt64 = 0
+    /// На томах без учёта регистра «Docs» и «docs» — одна папка, и файлы перезаписали бы друг друга.
+    func register(_ path: String, _ entry: ArchiveEntry) throws {
+      if let previous = normalized.updateValue(path, forKey: Self.normalize(path)),
+        previous != path
+      {
+        throw ArchiveError.duplicatePath
+      }
+      if let existing = paths.updateValue(entry, forKey: path),
+        existing.isDirectory != entry.isDirectory
+      {
+        throw ArchiveError.duplicatePath
+      }
+    }
+    paths.reserveCapacity(entries.count)
+    normalized.reserveCapacity(entries.count)
     for entry in entries {
       try ArchiveListing.validatePath(entry.path)
       guard !entry.isSymbolicLink else { throw ArchiveError.unsupportedExtraction }
       let sum = total.addingReportingOverflow(entry.isDirectory ? 0 : entry.size)
       guard !sum.overflow, sum.partialValue <= maximumBytes else { throw ArchiveError.outputLimit }
       total = sum.partialValue
-      let parts = entry.path.split(separator: "/")
-      for index in 1...parts.count {
-        let path = parts.prefix(index).joined(separator: "/")
-        let key = path.precomposedStringWithCanonicalMapping.lowercased()
-        if let previous = normalized[key], previous != path { throw ArchiveError.duplicatePath }
-        normalized[key] = path
-        let record = index == parts.count ? entry : ArchiveEntry(path: path, isDirectory: true)
-        if let existing = paths[path], existing.isDirectory != record.isDirectory {
-          throw ArchiveError.duplicatePath
+      try register(entry.path, entry)
+      // Папки без своей записи. Если папка уже известна, известны и все, в которых она лежит.
+      for folder in Array(entry.path.enclosingFolders).reversed() {
+        let path = String(folder)
+        if let existing = paths[path] {
+          guard existing.isDirectory else { throw ArchiveError.duplicatePath }
+          break
         }
-        if paths[path] == nil || index == parts.count { paths[path] = record }
+        try register(path, ArchiveEntry(path: path, isDirectory: true))
       }
     }
     self.paths = paths
+  }
+
+  private static func normalize(_ path: String) -> String {
+    let isASCII = path.utf8.allSatisfy { $0 < 0x80 }
+    return (isASCII ? path : path.precomposedStringWithCanonicalMapping).lowercased()
   }
 
   /// lstat и ручной обход не следуют ссылкам; незаявленные файлы нельзя опубликовать.

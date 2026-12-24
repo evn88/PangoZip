@@ -1,14 +1,14 @@
-import CryptoKit
 import Darwin
 import Foundation
 
 public actor ArchiveService {
   private struct Descriptor: Sendable {
     let format: String
-    let canModify: Bool
+    var canModify: Bool
     let isMultipart: Bool
     let volumeCount: Int
-    let entries: [ArchiveEntry]
+    let contents: ArchiveContents
+    var entries: [ArchiveEntry] { contents.entries }
   }
 
   private struct EncryptionPolicy: Sendable {
@@ -42,7 +42,7 @@ public actor ArchiveService {
     var digest: Data?
     var descriptor: Descriptor
     let encryption: EncryptionPolicy
-    var entries: [String: ArchiveEntry]
+    var entries: [String: ArchiveEntry] { descriptor.contents.index }
     var cache: [String: URL] = [:]
     var edits: [UUID: ArchiveEdit] = [:]
     var undo: UndoState?
@@ -95,9 +95,7 @@ public actor ArchiveService {
         repaired?.url ?? url, password: password, in: directory)
       if repaired != nil {
         // Изменение записало бы в исходный архив имена из копии: такой сеанс только для чтения.
-        descriptor = Descriptor(
-          format: descriptor.format, canModify: false, isMultipart: descriptor.isMultipart,
-          volumeCount: descriptor.volumeCount, entries: descriptor.entries)
+        descriptor.canModify = false
       }
       try Task.checkCancellation()
       guard initialGeneration == generation else { throw ArchiveError.sessionExpired }
@@ -106,10 +104,9 @@ public actor ArchiveService {
         url: url, source: repaired?.url ?? url, nameEncoding: repaired?.encoding,
         fingerprint: fingerprint, descriptor: descriptor,
         encryption: EncryptionPolicy(
-          format: descriptor.format, entries: descriptor.entries, password: password),
-        entries: Dictionary(uniqueKeysWithValues: descriptor.entries.map { ($0.path, $0) }))
+          format: descriptor.format, entries: descriptor.entries, password: password))
       sessions[id] = state
-      return try snapshot(id: id, state: state)
+      return snapshot(id: id, state: state)
     } catch {
       try? workspace.removeSession(id)
       throw error
@@ -242,7 +239,7 @@ public actor ArchiveService {
     let transaction = try workspace.transactionDirectory(nextTo: state.url)
     defer { try? workspace.removeTransaction(transaction) }
     let working = transaction.appendingPathComponent("restore." + undo.descriptor.format)
-    try await Self.copyArchive(undo.url, to: working)
+    try await Self.duplicateArchive(undo.url, to: working)
     try await verify(working, password: .reading(password), in: transaction)
     let descriptor = try await readArchive(working, password: password, in: transaction)
     guard descriptor.entries == undo.descriptor.entries else {
@@ -255,13 +252,11 @@ public actor ArchiveService {
     updated.fingerprint = try FileFingerprint(state.url)
     updated.digest = undo.digest
     updated.descriptor = undo.descriptor
-    updated.entries = Dictionary(
-      uniqueKeysWithValues: undo.descriptor.entries.map { ($0.path, $0) })
     updated.cache.removeAll()
     updated.undo = nil
     sessions[session.id] = updated
     try? FileManager.default.removeItem(at: undo.url)
-    return try snapshot(id: session.id, state: updated)
+    return snapshot(id: session.id, state: updated)
   }
 
   /// Удаляет данные сеанса, если для него не зарегистрирована блокирующая операция.
@@ -278,7 +273,8 @@ public actor ArchiveService {
     workspace.cleanup()
   }
 
-  /// Меняет копию на том же томе и проверяет результат перед согласованной заменой оригинала.
+  /// Собирает обновлённый архив рядом с оригиналом, проверяет его и только затем согласованно
+  /// заменяет оригинал. До замены оригинал лишь читается.
   private func mutate(
     _ mutation: Mutation, session: ArchiveSession, password: String,
     retainingWorkingCopies: Bool = false
@@ -299,15 +295,14 @@ public actor ArchiveService {
     let inputs = transaction.appendingPathComponent("inputs")
     try manager.createDirectory(
       at: inputs, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    // Копия архива сохраняет системные атрибуты; оригинал до commit не изменяется.
-    try await Self.copyArchive(state.url, to: working)
-    try Task.checkCancellation()
-    _ = try await checkedState(session)
     let usesPassword = encrypted || (state.descriptor.format == "7z" && !password.isEmpty)
     let writePassword = usesPassword ? try EnginePassword.writing(password) : .none
     let readPassword = usesPassword ? try EnginePassword.reading(password) : .none
-    if encrypted {
-      try await verify(working, password: readPassword, in: transaction)
+    // Неверный пароль обнаружится до долгого сжатия. Весь архив с ним проверяется после записи.
+    let probe = state.descriptor.entries.lazy.filter { $0.isEncrypted && $0.size > 0 }
+      .min { $0.size < $1.size }
+    if let probe {
+      try await verify(state.url, only: probe.path, password: readPassword, in: transaction)
     }
     var names: [String] = []
     var removed: Set<String> = []
@@ -341,18 +336,15 @@ public actor ArchiveService {
           })
         else { throw ArchiveError.activeEdits }
         try await StagedFiles.copy(
-          url, to: inputs.appendingPathComponent(name), skippingSystemFiles: skipsSystemFiles)
+          url, to: inputs.appendingPathComponent(name), skippingSystemFiles: skipsSystemFiles,
+          cloning: true)
         names.append(name)
       }
       guard !names.isEmpty else { throw ArchiveError.invalidOperation }
     case .delete(let paths):
-      guard !paths.isEmpty else { throw ArchiveError.invalidOperation }
-      for path in paths {
-        try ArchiveListing.validatePath(path)
-        let targets = state.entries.keys.filter { $0 == path || $0.hasPrefix(path + "/") }
-        guard !targets.isEmpty else { throw ArchiveError.invalidOperation }
-        removed.formUnion(targets)
-      }
+      let selection = PathSubtrees(
+        try ArchiveSelection.topLevelPaths(paths, entries: state.descriptor.entries))
+      removed = Set(state.entries.keys.filter(selection.contains))
       guard !state.edits.values.contains(where: { removed.contains($0.entry.path) }) else {
         throw ArchiveError.activeEdits
       }
@@ -382,21 +374,33 @@ public actor ArchiveService {
     try Self.writeNameList(names, to: list)
     var arguments =
       [
-        command, "-t" + state.descriptor.format, "-spd", "-ssc", "-snl", "-y", "-scsUTF-8", "-bsp0",
+        // «-sae» оставляет имя архива как есть: без него к имени без расширения добавилось бы «.zip».
+        command, "-t" + state.descriptor.format, "-sae", "-spd", "-ssc", "-snl", "-y", "-scsUTF-8",
+        "-bsp0",
         "-i@" + list.path,
       ] + writePassword.arguments
     if encrypted && state.descriptor.format == "7z" { arguments.append("-mhe=on") }
     if encrypted && state.descriptor.format == "zip" {
       arguments.append("-mem=" + state.encryption.zipMethod)
     }
-    arguments += ["--", working.path]
+    // «-u-» запрещает менять исходный архив, «-u!» пишет обновлённый в отдельный файл. Движок и так
+    // создаёт архив заново, поэтому рабочая копия оригинала была бы лишней.
+    arguments += ["-u-", "-u!" + working.path, "--", state.url.path]
+    let undoURL = try workspace.sessionDirectory(session.id).appendingPathComponent(
+      "undo-" + UUID().uuidString + "." + state.descriptor.format)
+    var retainedUndo = false
+    defer { if !retainedUndo { try? manager.removeItem(at: undoURL) } }
+    try await Self.duplicateArchive(state.url, to: undoURL)
+    // Суммы считаются, пока движок занят своими данными: ждать их отдельно не приходится.
+    async let undoDigest = Self.digest(of: undoURL, known: state.digest)
     try await runner(.background).run(
       arguments: arguments, input: writePassword.input,
       outputURL: transaction.appendingPathComponent("mutation.log"),
       limit: 32 * 1024 * 1024, workingDirectory: inputs)
+    async let workingDigest = ArchiveContentDigest.hash(working)
     try await verify(working, password: readPassword, in: transaction)
     let descriptor = try await readArchive(working, password: password, in: transaction)
-    let newEntries = Dictionary(uniqueKeysWithValues: descriptor.entries.map { ($0.path, $0) })
+    let newEntries = descriptor.contents.index
     guard descriptor.format == state.descriptor.format,
       removed.allSatisfy({ newEntries[$0] == nil })
     else { throw ArchiveError.extractionMismatch }
@@ -405,31 +409,19 @@ public actor ArchiveService {
         throw ArchiveError.extractionMismatch
       }
     }
-    for (path, entry) in state.entries where !entry.isDirectory && !removed.contains(path) {
-      let intentionallyChanged = names.contains { path == $0 || path.hasPrefix($0 + "/") }
-      if !intentionallyChanged {
-        guard let current = newEntries[path], current.size == entry.size,
-          current.checksum == entry.checksum, current.isEncrypted == entry.isEncrypted
-        else { throw ArchiveError.extractionMismatch }
-      }
+    // Всё, что не меняли, должно остаться прежним.
+    let changed = PathSubtrees(names)
+    for (path, entry) in state.entries where !entry.isDirectory && !changed.contains(path) {
+      guard let current = newEntries[path], current.size == entry.size,
+        current.checksum == entry.checksum, current.isEncrypted == entry.isEncrypted
+      else { throw ArchiveError.extractionMismatch }
     }
     try Task.checkCancellation()
     _ = try await checkedState(session)
-    let undoURL = try workspace.sessionDirectory(session.id).appendingPathComponent(
-      "undo-" + UUID().uuidString + "." + state.descriptor.format)
-    var retainedUndo = false
-    defer { if !retainedUndo { try? manager.removeItem(at: undoURL) } }
-    try await Self.copyArchive(state.url, to: undoURL)
-    let undoDigest: Data
-    if let digest = state.digest {
-      undoDigest = digest
-    } else {
-      undoDigest = try await ArchiveContentDigest.hash(undoURL)
-    }
     let undo = UndoState(
-      url: undoURL, fingerprint: try FileFingerprint(undoURL), digest: undoDigest,
+      url: undoURL, fingerprint: try FileFingerprint(undoURL), digest: try await undoDigest,
       descriptor: state.descriptor)
-    let digest = try await ArchiveContentDigest.hash(working)
+    let digest = try await workingDigest
     try Task.checkCancellation()
     let validated = try await checkedState(session)
     try replaceOriginal(validated, with: working, editFingerprints: editFingerprints)
@@ -437,7 +429,6 @@ public actor ArchiveService {
     updated.fingerprint = try FileFingerprint(state.url)
     updated.digest = digest
     updated.descriptor = descriptor
-    updated.entries = newEntries
     updated.cache.removeAll()
     updated.undo = undo
     for edit in savedEdits where !retainingWorkingCopies {
@@ -447,7 +438,7 @@ public actor ArchiveService {
     sessions[session.id] = updated
     retainedUndo = true
     if let previous = state.undo { try? manager.removeItem(at: previous.url) }
-    return try snapshot(id: session.id, state: updated)
+    return snapshot(id: session.id, state: updated)
   }
 
   /// Точные пути служебных файлов передаются движку списком исключений. Список делит строки
@@ -508,25 +499,26 @@ public actor ArchiveService {
     if let replacementError { throw replacementError }
   }
 
-  /// Независимые данные исключают касание ctime оригинала при удалении APFS-клона снимка.
-  /// Возвращает SHA-256 скопированных данных: отдельное чтение ради суммы не нужно.
-  @discardableResult
-  private static func copyArchive(_ source: URL, to destination: URL) async throws -> Data {
+  /// Готовая сумма подходит, пока файл не менялся: копия создана из уже проверенного архива.
+  private static func digest(of url: URL, known: Data?) async throws -> Data {
+    if let known { return known }
+    return try await ArchiveContentDigest.hash(url)
+  }
+
+  /// Делает независимый экземпляр архива: клон APFS, а где он невозможен — полную копию.
+  private static func duplicateArchive(_ source: URL, to destination: URL) async throws {
     try await BlockingWork.run {
       let before = try FileFingerprint(source)
       guard before.type == .typeRegular else { throw ArchiveError.invalidArchive }
-      try FileManager.default.createDirectory(
-        at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
-        attributes: [.posixPermissions: 0o700])
+      if StagedFiles.clone(source, to: destination) {
+        guard try before == FileFingerprint(source) else { throw ArchiveError.archiveChanged }
+        return
+      }
       let input = try FileBlocks.openForReading(source)
       defer { Darwin.close(input) }
       let output = try FileBlocks.create(destination)
       defer { Darwin.close(output) }
-      var hash = SHA256()
-      try FileBlocks.read(input) { block in
-        hash.update(bufferPointer: block)
-        try FileBlocks.write(block, to: output)
-      }
+      try FileBlocks.read(input) { try FileBlocks.write($0, to: output) }
       // COPYFILE_METADATA сохраняет quarantine, остальные xattr и ACL, не клонируя данные.
       guard fcopyfile(input, output, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
@@ -535,29 +527,33 @@ public actor ArchiveService {
       guard try before == FileFingerprint(source),
         try FileFingerprint(destination).type == .typeRegular
       else { throw ArchiveError.archiveChanged }
-      return Data(hash.finalize())
     }
   }
 
   /// Проверяет целостность движком и удаляет временный журнал независимо от результата.
+  /// `path` ограничивает проверку одной записью.
   private func verify(
-    _ url: URL, password: EnginePassword, in directory: URL,
+    _ url: URL, only path: String? = nil, password: EnginePassword, in directory: URL,
     progress: (@Sendable (EngineProgressUpdate) async -> Void)? = nil
   ) async throws {
     let output = directory.appendingPathComponent(UUID().uuidString + ".verify")
     defer { try? FileManager.default.removeItem(at: output) }
     try await runner(.background).run(
-      arguments: ["t", progress == nil ? "-bsp0" : "-bsp2"] + password.arguments + [
-        "--", url.path,
-      ],
+      arguments: ["t", "-spd", "-ssc", progress == nil ? "-bsp0" : "-bsp2"] + password.arguments
+        + ["--", url.path] + (path.map { [$0] } ?? []),
       input: password.input, outputURL: output,
       limit: 32 * 1024 * 1024, progress: progress)
   }
 
-  /// Отделяет заголовок 7zz от записей и разрешает изменение только поддерживаемых простых архивов.
+  /// Список на миллион файлов занимает около полугигабайта.
+  private static let listingLimit: UInt64 = 1024 * 1024 * 1024
+
+  /// Форматы одного сжатого потока без списка файлов.
+  private static let streamFormats: Set<String> = ["xz", "bzip2", "zstd", "lzma"]
+
   /// xz, bzip2, zstd и lzma не хранят имя файла: 7zz выводит его из имени архива, список — нет.
   static func namedStreamListing(_ body: String, format: String, url: URL) -> String {
-    guard ["xz", "bzip2", "zstd", "lzma"].contains(format),
+    guard streamFormats.contains(format),
       !body.hasPrefix("Path = "), !body.contains("\nPath = ")
     else { return body }
     let stem = url.deletingPathExtension().lastPathComponent
@@ -568,7 +564,7 @@ public actor ArchiveService {
 
   /// Однофайловый поток без поля размера нельзя проверить при извлечении, пока размер не известен.
   static func hasUnknownStreamSize(_ body: String, format: String) -> Bool {
-    ["xz", "bzip2", "zstd", "lzma"].contains(format)
+    streamFormats.contains(format)
       && (body.hasPrefix("Size = \n") || body.contains("\nSize = \n"))
   }
 
@@ -599,6 +595,7 @@ public actor ArchiveService {
     return (copy, encoding)
   }
 
+  /// Читает список архива. Разбор больших списков идёт вне исполнителя actor.
   private func readArchive(_ url: URL, password: String, in directory: URL) async throws
     -> Descriptor
   {
@@ -606,51 +603,51 @@ public actor ArchiveService {
     defer { try? FileManager.default.removeItem(at: listing) }
     let secret = try EnginePassword.reading(password)
     try await runner().run(
-      arguments: ["l", "-slt", "-sccUTF-8"] + secret.arguments + ["--", url.path],
-      input: secret.input, outputURL: listing, limit: 32 * 1024 * 1024)
-    guard let text = String(data: try Data(contentsOf: listing), encoding: .utf8),
-      let boundary = text.range(of: "\n----------\n")
-    else { throw ArchiveError.malformedListing }
-    let header = String(text[..<boundary.lowerBound])
-    let body = String(text[boundary.upperBound...])
-    let lines = header.components(separatedBy: "\n")
-    let format =
-      lines.first(where: { $0.hasPrefix("Type = ") }).map { String($0.dropFirst(7)).lowercased() }
-      ?? "unknown"
-    let multipart = lines.contains {
-      $0 == "Multivolume = +" || $0 == "Is Volume = +"
-        || ($0.hasPrefix("Volumes = ") && $0 != "Volumes = 1")
+      // «-spd» нужен и здесь: имя архива «a*.zip» иначе стало бы маской для соседних файлов.
+      arguments: ["l", "-slt", "-spd", "-sccUTF-8"] + secret.arguments + ["--", url.path],
+      input: secret.input, outputURL: listing, limit: Self.listingLimit)
+    let document = try ListingDocument(contentsOf: listing)
+    var body = document.body
+    if Self.streamFormats.contains(document.format) {
+      var text = Self.namedStreamListing(
+        String(decoding: body, as: UTF8.self), format: document.format, url: url)
+      if Self.hasUnknownStreamSize(text, format: document.format) {
+        let size = try await measureStream(url, password: secret, in: directory)
+        text = text.components(separatedBy: "\n")
+          .map { $0 == "Size = " ? "Size = \(size)" : $0 }.joined(separator: "\n")
+      }
+      body = Data(text.utf8)
     }
-    let stub = lines.contains { $0.hasPrefix("Offset = ") && $0 != "Offset = 0" }
-    var named = Self.namedStreamListing(body, format: format, url: url)
-    if Self.hasUnknownStreamSize(named, format: format) {
-      // bzip2 и zstd часто не хранят исходный размер: 7zz узнаёт его только полной проверкой потока.
-      let test = directory.appendingPathComponent(UUID().uuidString + ".test")
-      defer { try? FileManager.default.removeItem(at: test) }
-      try await runner().run(
-        arguments: ["t", "-bsp0", "-bso1", "-sccUTF-8"] + secret.arguments + ["--", url.path],
-        input: secret.input, outputURL: test, limit: 1024 * 1024)
-      guard let report = String(data: try Data(contentsOf: test), encoding: .utf8),
-        let size = Self.testedStreamSize(report)
-      else { throw ArchiveError.malformedListing }
-      named = named.components(separatedBy: "\n").map { $0 == "Size = " ? "Size = \(size)" : $0 }
-        .joined(separator: "\n")
-    }
-    let entries = try ArchiveListing.parse(named)
-    _ = try ArchiveListing.tree(from: entries)
+    let contents = try await BlockingWork.run { [body] in try ArchiveContents(listing: body) }
     return Descriptor(
-      format: format, canModify: ["zip", "7z", "tar"].contains(format) && !multipart && !stub,
-      isMultipart: multipart,
-      volumeCount: lines.first(where: { $0.hasPrefix("Volumes = ") })
-        .flatMap { Int($0.dropFirst(10)) } ?? 1,
-      entries: entries)
+      format: document.format,
+      canModify: ["zip", "7z", "tar"].contains(document.format) && !document.isMultipart
+        && !document.hasStub,
+      isMultipart: document.isMultipart, volumeCount: document.volumeCount, contents: contents)
+  }
+
+  /// bzip2 и zstd часто не хранят исходный размер: 7zz узнаёт его только полной проверкой потока.
+  private func measureStream(_ url: URL, password: EnginePassword, in directory: URL) async throws
+    -> UInt64
+  {
+    let output = directory.appendingPathComponent(UUID().uuidString + ".test")
+    defer { try? FileManager.default.removeItem(at: output) }
+    try await runner().run(
+      arguments: ["t", "-spd", "-bsp0", "-bso1", "-sccUTF-8"] + password.arguments + [
+        "--", url.path,
+      ],
+      input: password.input, outputURL: output, limit: 1024 * 1024)
+    guard let report = String(data: try Data(contentsOf: output), encoding: .utf8),
+      let size = Self.testedStreamSize(report)
+    else { throw ArchiveError.malformedListing }
+    return size
   }
 
   /// Строит независимый снимок интерфейса из текущего списка записей.
-  private func snapshot(id: UUID, state: SessionState) throws -> ArchiveSession {
+  private func snapshot(id: UUID, state: SessionState) -> ArchiveSession {
     ArchiveSession(
       id: id, url: state.url, entries: state.descriptor.entries,
-      roots: try ArchiveListing.tree(from: state.descriptor.entries),
+      roots: state.descriptor.contents.roots,
       format: state.descriptor.format, canModify: state.descriptor.canModify,
       nameEncoding: state.nameEncoding)
   }
@@ -742,18 +739,20 @@ extension ArchiveService {
     let transaction = try workspace.transactionDirectory(nextTo: proposedURL)
     defer { try? workspace.removeTransaction(transaction) }
     var sources: [ArchiveSource] = []
+    var names: Set<String> = []
     var seen: Set<URL> = []
+    let selected = Set(urls.map { $0.standardizedFileURL.path })
     for url in urls {
       guard url.isFileURL else { throw ArchiveError.invalidOperation }
       let path = url.standardizedFileURL
       guard seen.insert(path).inserted else { continue }
       // Если выбрана и папка, и её содержимое, сохраняем содержимое только внутри папки.
-      if urls.contains(where: { other in
-        other != url && path.path.hasPrefix(other.standardizedFileURL.path + "/")
-          && (try? FileFingerprint(other).type) == .typeDirectory
-      }) {
-        continue
+      let isNested = path.path.enclosingFolders.contains { folder in
+        let folder = String(folder)
+        return selected.contains(folder)
+          && (try? FileFingerprint(URL(fileURLWithPath: folder)).type) == .typeDirectory
       }
+      if isNested { continue }
       // Рабочая папка внутри исходной попала бы в собственный архив.
       let resolved = url.resolvingSymlinksInPath().standardizedFileURL.path
       guard !transaction.resolvingSymlinksInPath().path.hasPrefix(resolved + "/") else {
@@ -764,9 +763,7 @@ extension ArchiveService {
       }
       try ArchiveListing.validatePath(url.lastPathComponent)
       // Объекты из разных папок с одинаковым именем заняли бы одно место в корне архива.
-      guard !sources.contains(where: { $0.name == url.lastPathComponent }) else {
-        throw ArchiveError.duplicatePath
-      }
+      guard names.insert(url.lastPathComponent).inserted else { throw ArchiveError.duplicatePath }
       sources.append(ArchiveSource(url: path, name: url.lastPathComponent))
     }
     guard !sources.isEmpty else { throw ArchiveError.invalidOperation }
@@ -873,7 +870,7 @@ extension ArchiveService {
       progress: reporter.engine(
         phase: .verifying, from: 0.9, to: 0.99, totalBytes: bytes, totalFiles: files,
         outputURL: primary))
-    _ = try await readArchive(primary, password: password, in: transaction)
+    // Список не разбирается: проверка уже прочитала и оглавление, и данные, а имена проверил обход.
     try Task.checkCancellation()
     guard initialGeneration == generation else { throw ArchiveError.sessionExpired }
     await reporter.report(
@@ -907,7 +904,7 @@ extension ArchiveService {
   /// С `smartExtraction` единственный объект в корне архива публикуется без обёрточной папки;
   /// возвращается фактически опубликованный объект.
   public func extractArchive(
-    _ url: URL, password: String = "", maximumBytes: UInt64 = 100 * 1024 * 1024 * 1024,
+    _ url: URL, password: String = "", maximumBytes: UInt64? = nil,
     directory: URL? = nil, createsSubfolder: Bool = true, smartExtraction: Bool = false,
     progress: ArchiveProgressHandler? = nil
   ) async throws -> URL {
@@ -922,6 +919,7 @@ extension ArchiveService {
     let state = try await checkedState(session)
     let parent = directory ?? url.deletingLastPathComponent()
     guard parent.isFileURL else { throw ArchiveError.invalidOperation }
+    let maximumBytes = maximumBytes ?? Self.extractionLimit(in: parent)
     let destination = parent.appendingPathComponent(FinderSelection.extractionName(for: url))
     let transaction = try workspace.transactionDirectory(nextTo: destination)
     defer { try? workspace.removeTransaction(transaction) }
@@ -1043,18 +1041,18 @@ extension ArchiveService {
   /// Извлекает всю выборку одним запуском и публикует только проверенные корни.
   public func exportSelection(
     _ paths: [String], from session: ArchiveSession, to directory: URL, password: String = "",
-    maximumBytes: UInt64 = 100 * 1024 * 1024 * 1024,
+    maximumBytes: UInt64? = nil,
     progress: ArchiveProgressHandler? = nil
   ) async throws -> [URL] {
     let reporter = ArchiveProgressReporter(progress, pause: pause)
     await reporter.report(phase: .preparing)
     let state = try await checkedState(session)
     guard directory.isFileURL else { throw ArchiveError.invalidOperation }
+    let maximumBytes = maximumBytes ?? Self.extractionLimit(in: directory)
     guard !busy.contains(session.id) else { throw ArchiveError.operationInProgress }
     let roots = try ArchiveSelection.topLevelPaths(paths, entries: state.descriptor.entries)
-    let entries = state.descriptor.entries.filter { entry in
-      roots.contains { entry.path == $0 || entry.path.hasPrefix($0 + "/") }
-    }
+    let selection = PathSubtrees(roots)
+    let entries = state.descriptor.entries.filter { selection.contains($0.path) }
     _ = try ArchiveExtractionManifest(entries: entries, maximumBytes: maximumBytes)
     busy.insert(session.id)
     defer { busy.remove(session.id) }
@@ -1092,7 +1090,7 @@ extension ArchiveService {
   /// Готовит выбранную запись или дерево рядом с целью и публикует после проверки исходного архива.
   public func exportItem(
     _ path: String, from session: ArchiveSession, to destination: URL, password: String = "",
-    chooseUniqueName: Bool = false, maximumBytes: UInt64 = 100 * 1024 * 1024 * 1024,
+    chooseUniqueName: Bool = false, maximumBytes: UInt64? = nil,
     progress: ArchiveProgressHandler? = nil
   ) async throws -> URL {
     let reporter = ArchiveProgressReporter(progress, pause: pause)
@@ -1101,6 +1099,8 @@ extension ArchiveService {
     guard !busy.contains(session.id), destination.isFileURL else {
       throw ArchiveError.invalidOperation
     }
+    let maximumBytes =
+      maximumBytes ?? Self.extractionLimit(in: destination.deletingLastPathComponent())
     let entries = try ArchiveSelection.entries(for: path, in: state.descriptor.entries)
     let isDirectory = state.entries[path]?.isDirectory != false
     guard destination.standardizedFileURL != state.url.standardizedFileURL else {
@@ -1153,11 +1153,53 @@ extension ArchiveService {
     }
   }
 
-  /// Извлекает записи одним запуском движка в закрытый временный каталог.
+  /// Предел объёма распаковки защищает от архивов-бомб. Обычному большому архиву он не мешает:
+  /// если место на диске есть, предел растёт вместе с ним.
+  private static func extractionLimit(in directory: URL) -> UInt64 {
+    let values = try? directory.resourceValues(forKeys: [
+      .volumeAvailableCapacityForImportantUsageKey
+    ])
+    let available = values?.volumeAvailableCapacityForImportantUsage ?? 0
+    return max(100 * 1024 * 1024 * 1024, UInt64(max(0, available)))
+  }
+
+  /// Запускает движок один раз на всю выборку; `progress` получает долю этого запуска.
   ///
   /// Архив читается с места: копия перед распаковкой удваивала бы чтение и запись на диск.
   /// Замену архива во время работы ловит сверка отпечатков до публикации (её же повторяет
   /// `checkedState` вызывающей операции), а незаявленные файлы отклоняет manifest.
+  private func extract(
+    _ manifest: ArchiveExtractionManifest, of entries: [ArchiveEntry], from archive: URL,
+    archiveDescriptor: Descriptor, to output: URL, in directory: URL, password: String,
+    progress: (@Sendable (EngineProgressUpdate) async -> Void)?
+  ) async throws {
+    let volumes = try volumes(of: archive, descriptor: archiveDescriptor)
+    let fingerprints = try volumes.map { try FileFingerprint($0) }
+    if archiveDescriptor.isMultipart {
+      // Отпечаток сеанса есть только у первого тома: остальные могли измениться после открытия.
+      let latest = try await readArchive(archive, password: password, in: directory)
+      guard latest.entries == archiveDescriptor.entries else { throw ArchiveError.archiveChanged }
+    }
+    let list = directory.appendingPathComponent("extract.list")
+    try Self.writeNameList(entries.map(\.path), to: list)
+    let secret = try EnginePassword.reading(password)
+    let arguments =
+      ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", progress == nil ? "-bsp0" : "-bsp2"]
+      + ["-scsUTF-8"] + secret.arguments
+      + ["-i@" + list.path, "-o" + output.path, "--", archive.path]
+    try await runner(.background).run(
+      arguments: arguments, input: secret.input,
+      outputURL: directory.appendingPathComponent("extract.log"), limit: 32 * 1024 * 1024,
+      progress: progress,
+      validateOutput: { try manifest.validate(output, complete: false) })
+    if archiveDescriptor.isMultipart {
+      guard try volumes.map({ try FileFingerprint($0) }) == fingerprints else {
+        throw ArchiveError.archiveChanged
+      }
+    }
+  }
+
+  /// Извлекает записи в закрытый временный каталог и возвращает файлам их даты и права.
   private func extractEntries(
     _ entries: [ArchiveEntry], from archive: URL, archiveDescriptor: Descriptor, to output: URL,
     in transaction: URL, password: String, quarantineSource: URL, maximumBytes: UInt64,
@@ -1173,32 +1215,12 @@ extension ArchiveService {
         completedFiles: 0, totalFiles: workload.files,
         currentFile: (entries.first(where: { !$0.isDirectory && $0.size > 0 })
           ?? entries.first(where: { !$0.isDirectory }))?.path)
-      let volumes = try volumes(of: archive, descriptor: archiveDescriptor)
-      let fingerprints = try volumes.map { try FileFingerprint($0) }
-      if archiveDescriptor.isMultipart {
-        // Отпечаток сеанса есть только у первого тома: остальные могли измениться после открытия.
-        let descriptor = try await readArchive(archive, password: password, in: transaction)
-        guard descriptor.entries == archiveDescriptor.entries else {
-          throw ArchiveError.archiveChanged
-        }
-      }
-      let list = transaction.appendingPathComponent("extract.list")
-      try Self.writeNameList(entries.map(\.path), to: list)
-      let secret = try EnginePassword.reading(password)
-      try await runner(.background).run(
-        arguments: ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", "-scsUTF-8"] + secret.arguments + [
-          "-bsp2", "-i@" + list.path, "-o" + output.path, "--", archive.path,
-        ], input: secret.input, outputURL: transaction.appendingPathComponent("extract.log"),
-        limit: 32 * 1024 * 1024,
+      try await extract(
+        manifest, of: entries, from: archive, archiveDescriptor: archiveDescriptor, to: output,
+        in: transaction, password: password,
         progress: reporter.engine(
           phase: .extracting, from: start, to: 0.98, totalBytes: workload.bytes,
-          totalFiles: workload.files),
-        validateOutput: { try manifest.validate(output, complete: false) })
-      if archiveDescriptor.isMultipart {
-        guard try volumes.map({ try FileFingerprint($0) }) == fingerprints else {
-          throw ArchiveError.archiveChanged
-        }
-      }
+          totalFiles: workload.files))
     }
     try await BlockingWork.run(priority: .utility) {
       try Self.restoreAttributes(
@@ -1224,15 +1246,10 @@ extension ArchiveService {
       .sorted { $0.length > $1.length }
     for (entry, _) in deepestFirst {
       try Task.checkCancellation()
-      var attributes: [FileAttributeKey: Any] = [:]
-      if let date = entry.modifiedAt { attributes[.modificationDate] = date }
-      if let date = entry.createdAt { attributes[.creationDate] = date }
-      if let mode = entry.permissions, let value = Self.permissions(from: mode) {
-        attributes[.posixPermissions] = value
-      }
-      guard !attributes.isEmpty else { continue }
-      try FileManager.default.setAttributes(
-        attributes, ofItemAtPath: output.path + "/" + entry.path)
+      let attributes = RestoredAttributes(
+        created: entry.createdAt, modified: entry.modifiedAt,
+        permissions: entry.permissions.flatMap(Self.permissions))
+      try attributes.apply(to: output.path + "/" + entry.path)
     }
     try quarantine?.apply(to: output.path)
   }
@@ -1250,11 +1267,10 @@ extension ArchiveService {
     let state = try await checkedState(session)
     guard !busy.contains(session.id) else { throw ArchiveError.operationInProgress }
     let roots = try ArchiveSelection.topLevelPaths(paths, entries: state.descriptor.entries)
-    let files = state.descriptor.entries.filter { entry in
-      !entry.isDirectory && !entry.isSymbolicLink
-        && roots.contains { entry.path == $0 || entry.path.hasPrefix($0 + "/") }
-    }
-    .sorted { $0.path < $1.path }
+    let selection = PathSubtrees(roots)
+    let files = state.descriptor.entries
+      .filter { !$0.isDirectory && !$0.isSymbolicLink && selection.contains($0.path) }
+      .sorted { $0.path < $1.path }
     guard !files.isEmpty else { throw ArchiveError.unsupportedEntry }
     for entry in files { try ArchiveListing.validatePath(entry.path) }
     let totalBytes = files.reduce(UInt64(0)) { $0 &+ $1.size }
@@ -1267,40 +1283,54 @@ extension ArchiveService {
     defer { try? FileManager.default.removeItem(at: directory) }
     var records: [ChecksumRecord] = []
     var doneBytes: UInt64 = 0
-    for (index, entry) in files.enumerated() {
-      try Task.checkCancellation()
-      let output = directory.appendingPathComponent("item")
-      let base = doneBytes
-      let size = entry.size
-      let count = files.count
-      let name = entry.path
-      /// Доля всей работы: 80% веса файла занимает извлечение, 20% — хеширование.
-      let overall: @Sendable (Double) -> Double = { stage in
-        if totalBytes == 0 { return (Double(index) + stage) / Double(count) }
-        return (Double(base) + Double(size) * stage) / Double(totalBytes)
-      }
-      let report: @Sendable (ArchiveProgress.Phase, Double) async -> Void = { phase, stage in
+    for batch in Self.checksumBatches(files) {
+      let output = directory.appendingPathComponent("batch")
+      try FileManager.default.createDirectory(
+        at: output, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      defer { try? FileManager.default.removeItem(at: output) }
+      let batchBytes = batch.reduce(UInt64(0)) { $0 &+ $1.size }
+      let batchStart = doneBytes
+      let doneFiles = records.count
+      /// 80% веса порции занимает извлечение, 20% — хеширование.
+      let report: @Sendable (ArchiveProgress.Phase, Double, Int, String?) async -> Void = {
+        phase, stage, completed, name in
+        let bytes = Double(batchStart) + Double(batchBytes) * stage
+        let fraction =
+          totalBytes == 0
+          ? (Double(doneFiles) + Double(batch.count) * stage) / Double(files.count)
+          : bytes / Double(totalBytes)
         await reporter.report(
-          phase: phase, fraction: overall(stage),
-          processedBytes: base &+ UInt64(Double(size) * stage), totalBytes: totalBytes,
-          completedFiles: index, totalFiles: count, currentFile: name)
+          phase: phase, fraction: min(fraction, 0.99), processedBytes: UInt64(bytes),
+          totalBytes: totalBytes, completedFiles: completed, totalFiles: files.count,
+          currentFile: name)
       }
+      let manifest = try ArchiveExtractionManifest(entries: batch, maximumBytes: .max)
       var extractProgress: (@Sendable (EngineProgressUpdate) async -> Void)?
-      var hashProgress: (@Sendable (UInt64, UInt64) async -> Void)?
       if progress != nil {
-        extractProgress = { update in await report(.extracting, 0.8 * update.fraction) }
-        hashProgress = { processed, total in
-          let stage = total == 0 ? 1 : Double(processed) / Double(total)
-          await report(.verifying, 0.8 + 0.2 * stage)
+        extractProgress = { update in
+          await report(.extracting, 0.8 * update.fraction, doneFiles, update.file)
         }
       }
-      try await extractFile(
-        entry, from: state.source, to: output, password: password, progress: extractProgress)
-      let record = try await ArchiveChecksums.compute(
-        fileAt: output, id: name, name: name, progress: hashProgress)
-      try? FileManager.default.removeItem(at: output)
-      records.append(record)
-      doneBytes &+= entry.size
+      try await extract(
+        manifest, of: batch, from: state.source, archiveDescriptor: state.descriptor, to: output,
+        in: directory, password: password, progress: extractProgress)
+      try manifest.validate(output, complete: true)
+      for entry in batch {
+        let hashed = doneBytes - batchStart
+        let completed = records.count
+        var hashProgress: (@Sendable (UInt64, UInt64) async -> Void)?
+        if progress != nil {
+          hashProgress = { processed, _ in
+            let part = batchBytes == 0 ? 1 : Double(hashed &+ processed) / Double(batchBytes)
+            await report(.verifying, 0.8 + 0.2 * part, completed, entry.path)
+          }
+        }
+        records.append(
+          try await ArchiveChecksums.compute(
+            fileAt: output.appendingPathComponent(entry.path), id: entry.path, name: entry.path,
+            progress: hashProgress))
+        doneBytes &+= entry.size
+      }
     }
     try Task.checkCancellation()
     let latest = try await checkedState(session)
@@ -1309,5 +1339,28 @@ extension ArchiveService {
       phase: .finalizing, fraction: 1, processedBytes: totalBytes, totalBytes: totalBytes,
       completedFiles: files.count, totalFiles: files.count)
     return records
+  }
+
+  /// Делит файлы на порции, которые извлекаются одним запуском движка: отдельный запуск на каждый
+  /// файл в solid-архиве заново распаковывал бы всё, что лежит перед ним. Порция ограничивает
+  /// временное место на диске. Имена, которые совпадают без учёта регистра, извлекаются врозь.
+  private static func checksumBatches(_ files: [ArchiveEntry]) -> [[ArchiveEntry]] {
+    let limit: UInt64 = 512 * 1024 * 1024
+    guard (try? ArchiveExtractionManifest(entries: files, maximumBytes: .max)) != nil else {
+      return files.map { [$0] }
+    }
+    var batches: [[ArchiveEntry]] = []
+    var bytes: UInt64 = 0
+    for entry in files {
+      let sum = bytes.addingReportingOverflow(entry.size)
+      if batches.isEmpty || sum.overflow || sum.partialValue > limit {
+        batches.append([entry])
+        bytes = entry.size
+      } else {
+        batches[batches.count - 1].append(entry)
+        bytes = sum.partialValue
+      }
+    }
+    return batches
   }
 }

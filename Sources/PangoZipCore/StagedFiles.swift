@@ -25,17 +25,29 @@ struct FileFingerprint: Equatable, Sendable {
 
 enum StagedFiles {
   /// Копирует вне исполнителя actor; отмена передаётся копированию и ожидает его завершения.
-  static func copy(_ source: URL, to destination: URL, skippingSystemFiles: Bool = false)
-    async throws
-  {
+  /// `cloning` разрешает вместо копии мгновенный клон APFS, который не занимает места на диске.
+  static func copy(
+    _ source: URL, to destination: URL, skippingSystemFiles: Bool = false, cloning: Bool = false
+  ) async throws {
     try await BlockingWork.run {
-      try copyBlocking(source, to: destination, skippingSystemFiles: skippingSystemFiles)
+      try copyBlocking(
+        source, to: destination, skippingSystemFiles: skippingSystemFiles, cloning: cloning)
     }
+  }
+
+  /// Клон обычного файла: другой том или файловая система без клонов дают false.
+  static func clone(_ source: URL, to destination: URL) -> Bool {
+    guard clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+      return false
+    }
+    // Клон наследует блокировку файла в Finder, и временную папку не удалось бы убрать.
+    _ = lchflags(destination.path, 0)
+    return true
   }
 
   /// Не следует исходным ссылкам; проверяет стабильность обычных файлов и сохраняет их атрибуты.
   private static func copyBlocking(
-    _ source: URL, to destination: URL, skippingSystemFiles: Bool
+    _ source: URL, to destination: URL, skippingSystemFiles: Bool, cloning: Bool
   ) throws {
     try Task.checkCancellation()
     let manager = FileManager.default
@@ -62,9 +74,9 @@ enum StagedFiles {
         try ArchiveListing.validatePath(child)
         try copyBlocking(
           source.appendingPathComponent(child), to: destination.appendingPathComponent(child),
-          skippingSystemFiles: skippingSystemFiles)
+          skippingSystemFiles: skippingSystemFiles, cloning: cloning)
       }
-    } else {
+    } else if !cloning || !clone(source, to: destination) {
       let before = try FileFingerprint(source)
       let input = try FileBlocks.openForReading(source)
       defer { Darwin.close(input) }

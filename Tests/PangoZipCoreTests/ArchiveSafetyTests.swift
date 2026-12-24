@@ -25,6 +25,20 @@ final class ArchiveSafetyTests: XCTestCase {
     }
   }
 
+  /// Составные эмодзи и персидские слова содержат невидимые соединители: это обычные имена.
+  /// Знаки, которые меняют направление текста и подделывают расширение, запрещены.
+  func testAcceptsJoinersAndRejectsDirectionOverrides() {
+    for path in ["Семья 👨‍👩‍👧.txt", "می\u{200C}خواهم.txt", "soft\u{AD}hyphen", "папка/…"] {
+      XCTAssertNoThrow(try ArchiveListing.validatePath(path), path)
+    }
+    for path in [
+      "photo\u{202E}gpj.exe", "a\u{2066}b", "bell\u{7}", "next\u{85}line", "tab\t", "a/", "/", "",
+      "a/./b", "a/..", String(repeating: "a/", count: 128) + "a",
+    ] {
+      XCTAssertThrowsError(try ArchiveListing.validatePath(path), path)
+    }
+  }
+
   /// Проверяет, что пустые поля ссылки не превращают обычный TAR-файл в ссылку.
   func testTarRegularFileWithEmptyLinkMetadataIsPreviewable() throws {
     let entries = try ArchiveListing.parse(
