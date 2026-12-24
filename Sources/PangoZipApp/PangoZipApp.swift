@@ -171,7 +171,10 @@ final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
       WatchedFolderMonitor.shared.reload()
       setUpStatusItem()
       // Исходные программы для архивов запоминаются до того, как пользователь что-то изменит.
-      ArchiveAssociationsModel().captureInitialSnapshotIfNeeded()
+      // Модель опрашивает систему о каждом типе архива, поэтому нужна только при первом запуске.
+      if ArchiveAssociationSnapshotStore().initial == nil {
+        ArchiveAssociationsModel().captureInitialSnapshotIfNeeded()
+      }
       hideWindowsAfterLoginLaunch()
     }
   }

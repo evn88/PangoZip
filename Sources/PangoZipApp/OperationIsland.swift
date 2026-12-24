@@ -1,11 +1,10 @@
 import AppKit
-import SwiftUI
 
 /// Остров для операций из контекстного меню Finder: та же строка с ходом, что и после броска.
 @MainActor
 final class OperationIsland {
   let model = DropIslandModel()
-  private var panel: NSPanel?
+  private var panel: IslandPanel?
   private var frame: NSRect?
   private var hideTask: Task<Void, Never>?
 
@@ -19,12 +18,11 @@ final class OperationIsland {
     model.update(\.subtitle, to: subtitle)
     model.update(\.fraction, to: fraction)
     guard model.phase != phase else { return }
-    let panel = self.panel ?? makePanel()
+    let panel = self.panel ?? IslandPanel(model: model)
     self.panel = panel
     let frame = self.frame ?? placeIsland()
     self.frame = frame
-    panel.setFrame(
-      frame.insetBy(dx: -DropIslandView.margin, dy: -DropIslandView.margin), display: true)
+    panel.island = frame
     panel.orderFrontRegardless()
     model.phase = phase
   }
@@ -41,54 +39,13 @@ final class OperationIsland {
     }
   }
 
-  /// Место острова берётся из настроек основного приложения: у фонового процесса свой домен.
+  /// Строка встаёт над курсором, где только что было меню, или на место из настроек.
   private func placeIsland() -> NSRect {
-    let defaults = UserDefaults(suiteName: "app.pangozip.desktop") ?? .standard
-    let placement =
-      DropIslandPlacement(rawValue: defaults.string(forKey: DropIslandSettings.placementKey) ?? "")
-      ?? .top
-    model.placement = placement
+    model.placement = DropIslandSettings.placement
     let mouse = NSEvent.mouseLocation
-    let screen =
-      NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main ?? NSScreen.screens[0]
-    let visible = screen.visibleFrame
     let size = DropIslandPlacement.pillSize
-    switch placement {
-    case .top:
-      return NSRect(
-        x: visible.midX - size.width / 2, y: visible.maxY - 6 - size.height, width: size.width,
-        height: size.height)
-    case .edge:
-      return NSRect(
-        x: visible.maxX - 8 - size.width, y: visible.midY - size.height / 2, width: size.width,
-        height: size.height)
-    case .cursor:
-      // Строка встаёт над курсором, где только что было меню, но целиком в пределах экрана.
-      let x = min(
-        max(mouse.x, visible.minX + size.width / 2 + 12), visible.maxX - size.width / 2 - 12)
-      let y = min(
-        max(mouse.y + 70, visible.minY + size.height / 2 + 12),
-        visible.maxY - size.height / 2 - 12)
-      return NSRect(
-        x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height)
-    }
-  }
-
-  private func makePanel() -> NSPanel {
-    let panel = NSPanel(
-      contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
-      defer: false)
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = false
-    panel.level = .statusBar
-    panel.hidesOnDeactivate = false
-    panel.isReleasedWhenClosed = false
-    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-    let hosting = IslandHostingView(rootView: DropIslandView(model: model))
-    hosting.sizingOptions = []
-    hosting.onScroll = { [weak model] event in model?.scroll(event) ?? false }
-    panel.contentView = hosting
-    return panel
+    return model.placement.frame(
+      for: size, near: NSPoint(x: mouse.x, y: mouse.y + 70), room: size,
+      in: NSScreen.visibleFrame(at: mouse))
   }
 }

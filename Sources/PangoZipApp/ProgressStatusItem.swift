@@ -340,12 +340,3 @@ struct GoldProgressBar: View {
     }
   }
 }
-
-/// Хост острова, который принимает жест двумя пальцами: им остров смахивают в строку меню.
-final class IslandHostingView<Content: View>: NSHostingView<Content> {
-  var onScroll: ((NSEvent) -> Bool)?
-
-  override func scrollWheel(with event: NSEvent) {
-    if onScroll?(event) != true { super.scrollWheel(with: event) }
-  }
-}

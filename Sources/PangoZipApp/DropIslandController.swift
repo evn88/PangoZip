@@ -1,179 +1,6 @@
 import AppKit
 import PangoZipCore
-import SwiftUI
 import UniformTypeIdentifiers
-
-/// Где появляется остров: под строкой меню, у правого края экрана или рядом с курсором.
-enum DropIslandPlacement: String, CaseIterable, Identifiable {
-  case top, edge, cursor
-
-  var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .top: L10n.tr("Сверху")
-    case .edge: L10n.tr("Справа")
-    case .cursor: L10n.tr("У курсора")
-    }
-  }
-
-  // Размеры одинаковы во всех положениях: от места зависит только точка привязки острова.
-  /// Размер ярлычка, который виден, пока курсор далеко.
-  static let labelSize = CGSize(width: 138, height: 32)
-  /// Размер раскрытой площадки для броска.
-  static let openSize = CGSize(width: 340, height: 168)
-  static let pillSize = CGSize(width: 370, height: 64)
-}
-
-/// Что делает остров с идущей операцией: остаётся на экране или сам уходит в строку меню.
-enum DropIslandProgressMode: String, CaseIterable, Identifiable {
-  case keep, menuBar
-
-  var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .keep: L10n.tr("Оставлять остров на экране")
-    case .menuBar: L10n.tr("Через несколько секунд убирать в строку меню")
-    }
-  }
-
-  /// Сколько остров виден до ухода в строку меню: хватает, чтобы увидеть, что операция началась.
-  static let menuBarDelay: Duration = .seconds(6)
-}
-
-@MainActor
-enum DropIslandSettings {
-  static let enabledKey = "dropIslandEnabled"
-  static let progressModeKey = "dropIslandProgressMode"
-  static let placementKey = "dropIslandPlacement"
-  static let usesDefaultFolderKey = "dropIslandUsesDefaultFolder"
-  static let defaultFolderKey = "dropIslandDefaultFolder"
-
-  static var isEnabled: Bool {
-    UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
-  }
-
-  /// Читает настройку из домена основного приложения: у фонового процесса Finder свой домен.
-  static var progressMode: DropIslandProgressMode {
-    let defaults = UserDefaults(suiteName: "app.pangozip.desktop") ?? .standard
-    return DropIslandProgressMode(rawValue: defaults.string(forKey: progressModeKey) ?? "")
-      ?? .keep
-  }
-
-  static var placement: DropIslandPlacement {
-    DropIslandPlacement(rawValue: UserDefaults.standard.string(forKey: placementKey) ?? "") ?? .top
-  }
-
-  /// Папка по умолчанию действует, только если опция включена и папка существует.
-  static var defaultFolder: URL? {
-    let defaults = UserDefaults.standard
-    guard defaults.bool(forKey: usesDefaultFolderKey),
-      let path = defaults.string(forKey: defaultFolderKey), !path.isEmpty
-    else { return nil }
-    var isDirectory: ObjCBool = false
-    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
-      isDirectory.boolValue
-    else { return nil }
-    return URL(fileURLWithPath: path, isDirectory: true)
-  }
-}
-
-@MainActor
-final class DropIslandModel: ObservableObject {
-  enum Phase: Equatable {
-    case hidden, label, open, hot, working, done, failed
-  }
-
-  @Published var phase = Phase.hidden {
-    // Смахнутый остров возвращается на своё место, а не туда, где его отпустили.
-    didSet { if oldValue == .hidden, swipe != 0 { swipe = 0 } }
-  }
-  @Published var placement = DropIslandPlacement.top
-  @Published var isExtraction = false
-  @Published var title = ""
-  @Published var subtitle = ""
-  @Published var hint: String?
-  @Published var fraction: Double?
-  /// Есть ли результат, который можно показать в Finder после завершения.
-  @Published var canReveal = true
-  @Published var isPaused = false
-  /// Насколько остров сдвинут к краю экрана жестом смахивания, в точках.
-  @Published var swipe: CGFloat = 0
-  var cancel: () -> Void = {}
-  /// Убирает идущую операцию в строку меню; nil — смахивать нельзя.
-  var minimize: (() -> Void)?
-  /// Ставит операцию на паузу и снимает с неё; nil — операция паузу не поддерживает.
-  var togglePause: (() -> Void)?
-  private var scrollTravel: CGFloat = 0
-  var reveal: () -> Void = {}
-  var dismiss: () -> Void = {}
-
-  var size: CGSize { size(for: phase) }
-
-  /// Присваивает только новое значение: `@Published` оповещает подписчиков при любой записи,
-  /// даже если значение не изменилось.
-  func update<Value: Equatable>(
-    _ keyPath: ReferenceWritableKeyPath<DropIslandModel, Value>, to value: Value
-  ) {
-    if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
-  }
-
-  /// Куда уходит смахнутый остров: к краю экрана, у которого он стоит (координаты SwiftUI).
-  var swipeDirection: CGVector {
-    placement == .edge ? CGVector(dx: 1, dy: 0) : CGVector(dx: 0, dy: -1)
-  }
-
-  var canSwipe: Bool { phase == .working && minimize != nil }
-
-  /// Остров идёт за пальцами к краю и лишь слегка подаётся в обратную сторону.
-  func moveSwipe(_ travel: CGFloat) {
-    guard canSwipe else { return }
-    swipe = travel >= 0 ? travel : max(-12, travel / 4)
-  }
-
-  /// Достаточно сдвинутый или резко брошенный остров уходит в строку меню, иначе возвращается.
-  func endSwipe(predicted: CGFloat) {
-    guard canSwipe else { return }
-    if swipe > 36 || predicted > 110 {
-      minimize?()
-    } else {
-      withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { swipe = 0 }
-    }
-  }
-
-  /// Жест двумя пальцами по трекпаду над островом. Инерция после жеста не учитывается,
-  /// а колесо мыши без точных значений остров не сдвигает.
-  func scroll(_ event: NSEvent) -> Bool {
-    guard canSwipe, event.hasPreciseScrollingDeltas else { return false }
-    guard event.momentumPhase.isEmpty else { return true }
-    // При «естественной» прокрутке значения уже совпадают с движением пальцев.
-    let inverted = event.isDirectionInvertedFromDevice
-    let right = inverted ? event.scrollingDeltaX : -event.scrollingDeltaX
-    let up = inverted ? -event.scrollingDeltaY : event.scrollingDeltaY
-    switch event.phase {
-    case .began:
-      scrollTravel = 0
-    case .changed:
-      scrollTravel += placement == .edge ? right : up
-      moveSwipe(scrollTravel)
-    case .ended, .cancelled:
-      endSwipe(predicted: swipe)
-      scrollTravel = 0
-    default:
-      break
-    }
-    return true
-  }
-
-  func size(for phase: Phase) -> CGSize {
-    switch phase {
-    case .hidden, .label: DropIslandPlacement.labelSize
-    case .open, .hot: DropIslandPlacement.openSize
-    case .working, .done, .failed: DropIslandPlacement.pillSize
-    }
-  }
-}
 
 /// Следит за перетаскиванием файлов из других программ и выполняет брошенные на остров операции.
 @MainActor
@@ -217,7 +44,7 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
   private var stageTitle = ""
   private var resultURL: URL?
   private var monitor: Any?
-  private var panel: NSPanel?
+  private var panel: IslandPanel?
   private var dragChangeAtMouseDown = 0
   private var draggedURLs: [URL] = []
   /// Счётчик drag-pasteboard, с которого прочитаны `draggedURLs`: пока он не изменился,
@@ -242,6 +69,8 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
   /// Значок в строке меню, куда смахнули остров с идущей операцией.
   private let statusItem = ProgressStatusItem()
   private var minimized = false
+  /// Приложение завершается: показывать результат последней операции уже некому.
+  private var isTerminating = false
   private var remaining: TimeInterval?
   private var lastProgress: ArchiveProgress?
   /// Отложенный уход острова в строку меню, если так выбрано в настройках.
@@ -286,6 +115,7 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
 
   /// Отменяет операции и ждёт очистки временных файлов перед завершением приложения.
   func prepareTermination() async {
+    isTerminating = true
     jobs.removeAll()
     jobTask?.cancel()
     pauseTask?.cancel()
@@ -336,10 +166,7 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
     // Пока на экране строка операции, остров остаётся на прежнем месте.
     if work == .idle {
       dragOrigin = NSEvent.mouseLocation
-      let screen =
-        NSScreen.screens.first { $0.frame.contains(dragOrigin) } ?? NSScreen.main
-        ?? NSScreen.screens[0]
-      visibleFrame = screen.visibleFrame
+      visibleFrame = NSScreen.visibleFrame(at: dragOrigin)
       model.placement = DropIslandSettings.placement
       anchorGeneration += 1
     }
@@ -466,30 +293,11 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
     return description
   }
 
-  /// Прямоугольник острова на экране для заданного размера.
+  /// Прямоугольник острова на экране: площадка для броска встаёт рядом с местом захвата.
   private func islandRect(for size: CGSize) -> NSRect {
-    let frame = visibleFrame
-    switch model.placement {
-    case .top:
-      return NSRect(
-        x: frame.midX - size.width / 2, y: frame.maxY - 6 - size.height, width: size.width,
-        height: size.height)
-    case .edge:
-      return NSRect(
-        x: frame.maxX - 8 - size.width, y: frame.midY - size.height / 2, width: size.width,
-        height: size.height)
-    case .cursor:
-      // Площадка рядом с местом захвата, но целиком в пределах экрана.
-      let open = DropIslandPlacement.openSize
-      let x = min(
-        max(dragOrigin.x + 190, frame.minX + open.width / 2 + 12),
-        frame.maxX - open.width / 2 - 12)
-      let y = min(
-        max(dragOrigin.y + 120, frame.minY + open.height / 2 + 12),
-        frame.maxY - open.height / 2 - 12)
-      return NSRect(
-        x: x - size.width / 2, y: y - size.height / 2, width: size.width, height: size.height)
-    }
+    model.placement.frame(
+      for: size, near: NSPoint(x: dragOrigin.x + 190, y: dragOrigin.y + 120),
+      room: DropIslandPlacement.openSize, in: visibleFrame)
   }
 
   /// Окно растёт сразу, чтобы анимация не обрезалась; лишнее место убирается позже.
@@ -499,11 +307,9 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
     var target = islandRect(for: model.size(for: phase))
     // Объединять можно только с окном того же места привязки, иначе остров съедет.
     if panel.isVisible, panelGeneration == anchorGeneration {
-      let current = panel.frame.insetBy(dx: DropIslandView.margin, dy: DropIslandView.margin)
-      target = target.union(current)
+      target = target.union(panel.island)
     }
-    panel.setFrame(
-      target.insetBy(dx: -DropIslandView.margin, dy: -DropIslandView.margin), display: true)
+    panel.island = target
     panelGeneration = anchorGeneration
     panel.orderFrontRegardless()
   }
@@ -517,28 +323,13 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
       if self.model.phase == .hidden {
         panel.orderOut(nil)
       } else {
-        panel.setFrame(
-          self.islandRect(for: self.model.size)
-            .insetBy(dx: -DropIslandView.margin, dy: -DropIslandView.margin), display: true)
+        panel.island = self.islandRect(for: self.model.size)
       }
     }
   }
 
-  private func makePanel() -> NSPanel {
-    let panel = NSPanel(
-      contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
-      defer: false)
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = false
-    panel.level = .statusBar
-    panel.hidesOnDeactivate = false
-    panel.isReleasedWhenClosed = false
-    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-    let hosting = IslandHostingView(rootView: DropIslandView(model: model))
-    hosting.sizingOptions = []
-    hosting.onScroll = { [weak model] event in model?.scroll(event) ?? false }
-    panel.contentView = hosting
+  private func makePanel() -> IslandPanel {
+    let panel = IslandPanel(model: model)
     panel.registerForDraggedTypes([.fileURL])
     panel.delegate = self
     return panel
@@ -696,6 +487,7 @@ final class DropIslandController: NSObject, NSWindowDelegate, NSDraggingDestinat
       if jobs.isEmpty { restore() }
       return
     }
+    guard !isTerminating else { return }
     // Результат остаётся на виду, но следующая операция в очереди ждёт недолго.
     let delay: Duration =
       !jobs.isEmpty ? .seconds(1.5) : work == .failed ? .seconds(20) : .seconds(6)
