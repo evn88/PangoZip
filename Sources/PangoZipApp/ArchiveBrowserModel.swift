@@ -1,7 +1,6 @@
 import AppKit
 import Foundation
 import PangoZipCore
-import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -172,9 +171,7 @@ final class ArchiveBrowserModel: ObservableObject {
 
   private let service: ArchiveService
   private var autosaveTask: Task<Void, Never>?
-  private var savedCopies: [UUID: WorkingCopySnapshot] = [:]
-  private var observedCopies: [UUID: WorkingCopySnapshot] = [:]
-  private var failedCopies: [UUID: WorkingCopySnapshot] = [:]
+  private var workingCopies = WorkingCopyMonitor()
   private var acceptsQueuedOperations = false
   private var actionTask: Task<Void, Never>?
   private var previewTask: Task<Void, Never>?
@@ -764,10 +761,8 @@ final class ArchiveBrowserModel: ObservableObject {
   /// Следит за адресом файла, поэтому атомарное сохранение редактора не теряет наблюдение.
   func watchWorkingCopy(_ edit: ArchiveEdit) throws {
     guard !activeEdits.contains(where: { $0.id == edit.id }) else { return }
-    let snapshot = try WorkingCopySnapshot(edit.fileURL)
+    try workingCopies.watch(edit)
     activeEdits.append(edit)
-    savedCopies[edit.id] = snapshot
-    observedCopies[edit.id] = snapshot
     guard autosaveTask == nil else { return }
     autosaveTask = Task { [weak self] in
       while !Task.isCancelled {
@@ -781,25 +776,14 @@ final class ArchiveBrowserModel: ObservableObject {
   /// Два одинаковых снимка подряд дают редактору закончить запись перед транзакцией архива.
   func autosaveChangedCopies() async {
     guard canModify, queuedOperations.isEmpty, !isQueuePaused else { return }
-    var changed: [ArchiveEdit] = []
-    for edit in activeEdits {
-      guard let snapshot = try? WorkingCopySnapshot(edit.fileURL) else { continue }
-      if snapshot != savedCopies[edit.id], snapshot == observedCopies[edit.id],
-        snapshot != failedCopies[edit.id]
-      {
-        changed.append(edit)
-      }
-      observedCopies[edit.id] = snapshot
-    }
+    let changed = workingCopies.settledChanges(in: activeEdits)
     if !changed.isEmpty { start(.autosave(changed)) }
   }
 
   private func stopWatchingCopies() {
     autosaveTask?.cancel()
     autosaveTask = nil
-    savedCopies.removeAll()
-    observedCopies.removeAll()
-    failedCopies.removeAll()
+    workingCopies = WorkingCopyMonitor()
   }
 
   /// Создаёт рабочую копию и автоматически сохраняет изменения редактора в архив.
@@ -1350,27 +1334,21 @@ final class ArchiveBrowserModel: ObservableObject {
     async throws
   {
     guard let session, !edits.isEmpty else { return }
-    let snapshots = try Dictionary(
-      uniqueKeysWithValues: edits.map {
-        ($0.id, try WorkingCopySnapshot($0.fileURL))
-      })
+    let snapshots = try WorkingCopyMonitor.snapshots(of: edits)
     await settlePreviews()
     operationMessage = L10n.tr("Автоматическое сохранение в архив…")
     do {
       let updated = try await service.save(
         edits, in: session, password: password, retainingWorkingCopies: retainingWorkingCopies)
       await apply(updated)
-      for (id, snapshot) in snapshots {
-        savedCopies[id] = snapshot
-        failedCopies[id] = nil
-      }
+      workingCopies.markSaved(snapshots)
       if !retainingWorkingCopies {
         activeEdits.removeAll { edit in edits.contains { $0.id == edit.id } }
         if activeEdits.isEmpty { stopWatchingCopies() }
       }
       operationMessage = L10n.tr("Изменения сохранены в архив")
     } catch {
-      for (id, snapshot) in snapshots { failedCopies[id] = snapshot }
+      workingCopies.markFailed(snapshots)
       throw error
     }
   }
@@ -1524,8 +1502,7 @@ final class ArchiveBrowserModel: ObservableObject {
   private func confirmWorkingCopies() async -> Bool {
     guard !Task.isCancelled else { return false }
     let edits = parentLocations.first?.activeEdits ?? activeEdits
-    guard edits.contains(where: { (try? WorkingCopySnapshot($0.fileURL)) != savedCopies[$0.id] })
-    else { return await restoreRoot() }
+    guard workingCopies.hasUnsavedChanges(in: edits) else { return await restoreRoot() }
     let alert = NSAlert()
     alert.messageText = L10n.tr("Сохранить рабочие копии в архив?")
     alert.informativeText =
@@ -1578,9 +1555,13 @@ final class ArchiveBrowserModel: ObservableObject {
   /// Не сбрасывает сеанс, если пользователь отменил закрытие или очистка завершилась ошибкой.
   private func closeCurrentSession() async -> Bool {
     await settlePreviews()
-    guard !Task.isCancelled, confirmDraftReplacement(), await confirmWorkingCopies() else {
-      return false
-    }
+    guard !Task.isCancelled else { return false }
+    return await endSession()
+  }
+
+  /// Спрашивает о черновике и рабочих копиях, закрывает сеанс и возвращает окно в исходный вид.
+  private func endSession() async -> Bool {
+    guard confirmDraftReplacement(), await confirmWorkingCopies() else { return false }
     await settlePreviews()
     guard !Task.isCancelled else { return false }
     do {
@@ -1623,110 +1604,13 @@ final class ArchiveBrowserModel: ObservableObject {
     actionTask?.cancel()
     await actionTask?.value
     await settlePreviews()
-    guard confirmDraftReplacement(), await confirmWorkingCopies() else { return false }
-    await settlePreviews()
-    guard !Task.isCancelled else { return false }
-    do {
-      if let session { try await service.close(session) }
-    } catch {
-      errorMessage = error.localizedDescription
-      return false
-    }
-    await replaceSession(nil)
-    discardDraft()
-    operationMessage = nil
-    activeEdits.removeAll()
-    stopWatchingCopies()
-    selectedPaths = []
-    searchText = ""
-    pendingFinderFiles = []
-    loadState = .idle
-    failedOperation = nil
-    isPasswordPromptPresented = false
-    errorMessage = nil
+    guard await endSession() else { return false }
     if terminate {
       incomingRequests.removeAll()
       await service.cleanup()
     }
     didClose = true
     return true
-  }
-}
-
-struct QuickLookPreview: NSViewRepresentable {
-  let url: URL
-  /// Передаёт Quick Look только уже извлечённый локальный файл.
-  func makeNSView(context: Context) -> QLPreviewView {
-    let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-    // По умолчанию Quick Look сам закрывает view вместе с окном. SwiftUI может пережить это
-    // окно и снова вызвать updateNSView, а установка previewItem в закрытый view — assert и abort.
-    // Поэтому закрываем view только в dismantleNSView, когда SwiftUI окончательно его убирает.
-    view.shouldCloseWithWindow = false
-    view.previewItem = url as NSURL
-    return view
-  }
-  /// Обновляет тот же Quick Look view при смене файла без создания второго экземпляра.
-  func updateNSView(_ nsView: QLPreviewView, context: Context) {
-    guard nsView.previewItem?.previewItemURL != url else { return }
-    nsView.previewItem = url as NSURL
-  }
-  /// Освобождает ресурсы Quick Look после того, как SwiftUI больше не будет обращаться к view.
-  static func dismantleNSView(_ nsView: QLPreviewView, coordinator: ()) {
-    nsView.close()
-  }
-}
-
-/// Текстовый предпросмотр в оформлении приложения. Quick Look рисует текст во внешнем процессе
-/// по системной теме, поэтому при принудительно выбранном оформлении его заменяет этот вид.
-struct PlainTextPreview: NSViewRepresentable {
-  let url: URL
-  private static let byteLimit = 1_000_000
-
-  /// Замена нужна только текстовым файлам и только когда тема приложения отличается от системной.
-  @MainActor
-  static func shouldReplaceQuickLook(for url: URL) -> Bool {
-    let systemIsDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark"
-    let appIsDark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-    guard systemIsDark != appIsDark else { return false }
-    return UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true
-  }
-
-  func makeNSView(context: Context) -> NSScrollView {
-    let scroll = NSTextView.scrollableTextView()
-    // Фон как у таблицы: белый в светлом оформлении и тёмно-синий в тёмном.
-    scroll.drawsBackground = false
-    if let text = scroll.documentView as? NSTextView {
-      text.isEditable = false
-      text.drawsBackground = false
-      text.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-      text.textColor = .labelColor
-      text.textContainerInset = NSSize(width: 10, height: 12)
-    }
-    load(into: scroll, coordinator: context.coordinator)
-    return scroll
-  }
-
-  func updateNSView(_ nsView: NSScrollView, context: Context) {
-    load(into: nsView, coordinator: context.coordinator)
-  }
-
-  func makeCoordinator() -> Coordinator { Coordinator() }
-
-  final class Coordinator {
-    var loadedURL: URL?
-  }
-
-  /// Читает только начало файла: предпросмотр не должен загружать в память большие журналы.
-  private func load(into scroll: NSScrollView, coordinator: Coordinator) {
-    guard coordinator.loadedURL != url, let text = scroll.documentView as? NSTextView else {
-      return
-    }
-    coordinator.loadedURL = url
-    let handle = try? FileHandle(forReadingFrom: url)
-    defer { try? handle?.close() }
-    let data = (try? handle?.read(upToCount: Self.byteLimit)) ?? Data()
-    text.string = String(decoding: data, as: UTF8.self)
-    text.scroll(.zero)
   }
 }
 
