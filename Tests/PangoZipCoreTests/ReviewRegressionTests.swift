@@ -126,10 +126,8 @@ final class ReviewRegressionTests: XCTestCase, @unchecked Sendable {
   /// Папка без права записи публикуется с исходными правами, а её черновик удаляется.
   func testReadOnlyDirectoriesArePublishedAndRemoved() throws {
     let root = try fixture()
-    defer {
-      chmod(root.appendingPathComponent("Published").path, 0o700)
-      try? FileManager.default.removeItem(at: root)
-    }
+    // Обычное удаление не справилось бы с вложенной папкой без права записи.
+    defer { try? TemporaryWorkspace.removeTree(root) }
     for name in ["Locked", "Stale"] {
       let inner = root.appendingPathComponent(name + "/Inner")
       try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
