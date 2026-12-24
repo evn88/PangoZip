@@ -28,13 +28,8 @@ enum StagedFiles {
   static func copy(_ source: URL, to destination: URL, skippingSystemFiles: Bool = false)
     async throws
   {
-    let task = Task.detached(priority: .userInitiated) {
+    try await BlockingWork.run {
       try copyBlocking(source, to: destination, skippingSystemFiles: skippingSystemFiles)
-    }
-    try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
     }
   }
 
@@ -71,18 +66,11 @@ enum StagedFiles {
       }
     } else {
       let before = try FileFingerprint(source)
-      _ = manager.createFile(
-        atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600])
-      let input = try FileHandle(forReadingFrom: source)
-      let output = try FileHandle(forWritingTo: destination)
-      defer {
-        try? input.close()
-        try? output.close()
-      }
-      while let data = try input.read(upToCount: 256 * 1024), !data.isEmpty {
-        try Task.checkCancellation()
-        try output.write(contentsOf: data)
-      }
+      let input = try FileBlocks.openForReading(source)
+      defer { Darwin.close(input) }
+      let output = try FileBlocks.create(destination)
+      defer { Darwin.close(output) }
+      try FileBlocks.read(input) { try FileBlocks.write($0, to: output) }
       guard try before == FileFingerprint(source) else { throw ArchiveError.editedFileChanged }
       try Quarantine.copy(from: source, to: destination)
     }

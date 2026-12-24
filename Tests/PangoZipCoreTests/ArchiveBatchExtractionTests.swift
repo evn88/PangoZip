@@ -143,8 +143,8 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     }
   }
 
-  /// Нумерованные части копируются вместе и извлекаются тем же единственным запуском x.
-  func testNumericSplitArchiveUsesPrivateVolumeSnapshot() async throws {
+  /// Нумерованные части читаются с места и извлекаются одним запуском x.
+  func testNumericSplitArchiveExtractsInOneRun() async throws {
     let root = try fixture()
     defer { try? FileManager.default.removeItem(at: root) }
     let payload = Data((0..<8192).map { UInt8(truncatingIfNeeded: $0 &* 67) })
@@ -160,6 +160,76 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(try Data(contentsOf: output[1]), payload)
     XCTAssertEqual(
       try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "x\n")
+    await service.cleanup()
+  }
+
+  /// Многотомный ZIP с частями .z01 тоже извлекается одним запуском: имена томов знает движок.
+  func testSpannedZipExtractsInOneRun() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    var generator = SystemRandomNumberGenerator()
+    let payload = Data((0..<200_000).map { _ in UInt8.random(in: 0...255, using: &generator) })
+    try payload.write(to: root.appendingPathComponent("large.dat"))
+    try run(
+      URL(fileURLWithPath: "/usr/bin/zip"),
+      arguments: ["-q", "-r", "-s", "64k", "spanned.zip", "docs", "large.dat"], in: root)
+    XCTAssertTrue(
+      FileManager.default.fileExists(atPath: root.appendingPathComponent("spanned.z01").path))
+    let service = ArchiveService(executableURL: try countingEngine(in: root))
+    let session = try await service.open(root.appendingPathComponent("spanned.zip"))
+    XCTAssertFalse(session.canModify)
+    let output = try await service.exportSelection(
+      ["docs", "large.dat"], from: session, to: root.appendingPathComponent("output"))
+    XCTAssertEqual(try Data(contentsOf: output[1]), payload)
+    XCTAssertEqual(
+      try String(contentsOf: root.appendingPathComponent("calls"), encoding: .utf8), "x\n")
+    await service.cleanup()
+  }
+
+  /// Том, заменённый после открытия архива, не попадает в результат.
+  func testChangedVolumeIsRejected() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try run(engine, arguments: ["a", "-mx0", "-v200b", "split.7z", "docs"], in: root)
+    let service = ArchiveService(executableURL: engine)
+    let session = try await service.open(root.appendingPathComponent("split.7z.001"))
+    let last = try XCTUnwrap(
+      try FileManager.default.contentsOfDirectory(atPath: root.path)
+        .filter { $0.hasPrefix("split.7z.") }.max())
+    try run(engine, arguments: ["a", "-mx0", "-v200b", "other.7z", "a*.txt"], in: root)
+    try Data(contentsOf: root.appendingPathComponent("other.7z.001"))
+      .write(to: root.appendingPathComponent(last))
+    do {
+      _ = try await service.exportSelection(
+        ["docs"], from: session, to: root.appendingPathComponent("output"))
+      XCTFail("Expected changed volume")
+    } catch {}
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(
+        atPath: root.appendingPathComponent("output").path),
+      [])
+    await service.cleanup()
+  }
+
+  /// Повреждённый архив не оставляет файлов: контрольную сумму сверяет сама распаковка.
+  func testDamagedArchivePublishesNothing() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let payload = Data((0..<8192).map { UInt8(truncatingIfNeeded: $0 &* 67) })
+    try payload.write(to: root.appendingPathComponent("large.dat"))
+    try run(engine, arguments: ["a", "-mx0", "damaged.zip", "large.dat"], in: root)
+    let archive = root.appendingPathComponent("damaged.zip")
+    var bytes = try Data(contentsOf: archive)
+    let offset = try XCTUnwrap(bytes.range(of: payload)).lowerBound + 4096
+    bytes[offset] ^= 0xFF
+    try bytes.write(to: archive)
+    let service = ArchiveService(executableURL: engine)
+    let output = root.appendingPathComponent("output")
+    do {
+      _ = try await service.extractArchive(archive, directory: output)
+      XCTFail("Expected damaged archive")
+    } catch { XCTAssertEqual(error as? ArchiveError, .invalidArchive) }
+    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: output.path), [])
     await service.cleanup()
   }
 

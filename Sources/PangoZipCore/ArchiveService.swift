@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -508,41 +509,33 @@ public actor ArchiveService {
   }
 
   /// Независимые данные исключают касание ctime оригинала при удалении APFS-клона снимка.
-  private static func copyArchive(_ source: URL, to destination: URL) async throws {
-    let task = Task.detached(priority: .userInitiated) {
-      try Task.checkCancellation()
+  /// Возвращает SHA-256 скопированных данных: отдельное чтение ради суммы не нужно.
+  @discardableResult
+  private static func copyArchive(_ source: URL, to destination: URL) async throws -> Data {
+    try await BlockingWork.run {
       let before = try FileFingerprint(source)
       guard before.type == .typeRegular else { throw ArchiveError.invalidArchive }
       try FileManager.default.createDirectory(
         at: destination.deletingLastPathComponent(), withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700])
-      let inputFD = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-      guard inputFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-      defer { Darwin.close(inputFD) }
-      let outputFD = Darwin.open(
-        destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-      guard outputFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-      defer { Darwin.close(outputFD) }
-      let input = FileHandle(fileDescriptor: inputFD, closeOnDealloc: false)
-      let output = FileHandle(fileDescriptor: outputFD, closeOnDealloc: false)
-      while let data = try input.read(upToCount: 256 * 1024), !data.isEmpty {
-        try Task.checkCancellation()
-        try output.write(contentsOf: data)
+      let input = try FileBlocks.openForReading(source)
+      defer { Darwin.close(input) }
+      let output = try FileBlocks.create(destination)
+      defer { Darwin.close(output) }
+      var hash = SHA256()
+      try FileBlocks.read(input) { block in
+        hash.update(bufferPointer: block)
+        try FileBlocks.write(block, to: output)
       }
       // COPYFILE_METADATA сохраняет quarantine, остальные xattr и ACL, не клонируя данные.
-      guard fcopyfile(inputFD, outputFD, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0 else {
+      guard fcopyfile(input, output, nil, copyfile_flags_t(COPYFILE_METADATA)) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
       }
       try Task.checkCancellation()
       guard try before == FileFingerprint(source),
         try FileFingerprint(destination).type == .typeRegular
       else { throw ArchiveError.archiveChanged }
-    }
-    try await withTaskCancellationHandler {
-      try await task.value
-      try Task.checkCancellation()
-    } onCancel: {
-      task.cancel()
+      return Data(hash.finalize())
     }
   }
 
@@ -833,16 +826,15 @@ extension ArchiveService {
               workingDirectory: transaction),
           ], outputURL: log, limit: 32 * 1024 * 1024, progress: engineProgress)
       } else {
+        var arguments = ["a", "-t" + format, progress == nil ? "-bsp0" : "-bsp2"]
+        arguments += selection + settings.arguments + settings.volumeArguments
+        if !password.isEmpty {
+          let hidesNames = settings.encryptsFileNames ? "-mhe=on" : "-mhe=off"
+          arguments += secret.arguments + [format == "7z" ? hidesNames : "-mem=AES256"]
+        }
+        arguments += ["--", working.path]
         try await runner(.background).run(
-          arguments: ["a", "-t" + format, progress == nil ? "-bsp0" : "-bsp2"] + selection
-            + settings.arguments + settings.volumeArguments
-            + (password.isEmpty
-              ? []
-              : secret.arguments + [
-                format == "7z"
-                  ? (settings.encryptsFileNames ? "-mhe=on" : "-mhe=off") : "-mem=AES256"
-              ])
-            + ["--", working.path],
+          arguments: arguments,
           input: secret.input, outputURL: log, limit: 32 * 1024 * 1024,
           workingDirectory: transaction, progress: engineProgress)
       }
@@ -938,7 +930,7 @@ extension ArchiveService {
       at: output, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     var source = state.source
     var descriptor = state.descriptor
-    var verificationStart = 0.0
+    var extractionStart = 0.0
     // В tar.gz/tgz и аналогах сначала снимаем слой сжатия, затем извлекаем TAR.
     if ["gzip", "bzip2", "xz", "zstd", "lzma"].contains(descriptor.format),
       descriptor.entries.count == 1,
@@ -960,22 +952,13 @@ extension ArchiveService {
           completedFiles: 0, totalFiles: 1, currentFile: entry.path, outputURL: url),
         // gzip хранит размер по модулю 4 ГиБ; целостность потока подтверждает его CRC.
         sizeLimit: descriptor.format == "gzip" ? maximumBytes : nil)
-      verificationStart = 0.1
+      extractionStart = 0.1
       descriptor = try await readArchive(source, password: password, in: transaction)
       guard descriptor.format == "tar" else { throw ArchiveError.invalidArchive }
     }
-    _ = try ArchiveExtractionManifest(entries: descriptor.entries, maximumBytes: maximumBytes)
     let workload = try ArchiveWorkload(entries: descriptor.entries)
-    let extractionStart = verificationStart + 0.1
-    let verificationBase = verificationStart
-    await reporter.report(
-      phase: .verifying, fraction: verificationBase, processedBytes: 0,
-      totalBytes: workload.bytes, totalFiles: workload.files, outputURL: url)
-    try await verify(
-      source, password: .reading(password), in: transaction,
-      progress: reporter.engine(
-        phase: .verifying, from: verificationBase, to: extractionStart,
-        totalBytes: workload.bytes, totalFiles: workload.files, outputURL: url))
+    // Отдельной проверки перед распаковкой нет: движок сверяет контрольную сумму каждого файла
+    // при записи, а до успешного конца файлы лежат в закрытом временном каталоге.
     try await extractEntries(
       descriptor.entries, from: source, archiveDescriptor: descriptor, to: output,
       in: transaction, password: password, quarantineSource: url, maximumBytes: maximumBytes,
@@ -1152,13 +1135,13 @@ extension ArchiveService {
     return result
   }
 
-  /// Числовые части имеют однозначные имена; остальные схемы остаются на потоковом извлечении.
-  private func snapshotVolumes(for archive: URL, descriptor: Descriptor) throws -> [URL]? {
-    guard descriptor.isMultipart else { return [archive] }
+  /// Все файлы многотомного архива с числовыми частями. Для остальных схем (`.z01`, `.part1.rar`)
+  /// имена томов знает только движок, поэтому возвращается сам архив.
+  private func volumes(of archive: URL, descriptor: Descriptor) throws -> [URL] {
     let suffix = archive.pathExtension
-    guard descriptor.format == "split", !suffix.isEmpty, suffix.count <= 8,
+    guard descriptor.isMultipart, descriptor.format == "split", !suffix.isEmpty, suffix.count <= 8,
       suffix.allSatisfy({ $0.isASCII && $0.isNumber }), Int(suffix) == 1
-    else { return nil }
+    else { return [archive] }
     guard descriptor.volumeCount > 1, descriptor.volumeCount <= 10_000 else {
       throw ArchiveError.outputLimit
     }
@@ -1170,89 +1153,88 @@ extension ArchiveService {
     }
   }
 
-  /// Стабильная копия исключает замену архива между проверкой путей и записью движком в staging.
+  /// Извлекает записи одним запуском движка в закрытый временный каталог.
+  ///
+  /// Архив читается с места: копия перед распаковкой удваивала бы чтение и запись на диск.
+  /// Замену архива во время работы ловит сверка отпечатков до публикации (её же повторяет
+  /// `checkedState` вызывающей операции), а незаявленные файлы отклоняет manifest.
   private func extractEntries(
     _ entries: [ArchiveEntry], from archive: URL, archiveDescriptor: Descriptor, to output: URL,
     in transaction: URL, password: String, quarantineSource: URL, maximumBytes: UInt64,
     reporter: ArchiveProgressReporter, start: Double
   ) async throws {
     let manifest = try ArchiveExtractionManifest(entries: entries, maximumBytes: maximumBytes)
-    let manager = FileManager.default
-    try manager.createDirectory(
+    try FileManager.default.createDirectory(
       at: output, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let workload = try ArchiveWorkload(entries: entries)
     if !entries.isEmpty {
+      let workload = try ArchiveWorkload(entries: entries)
       await reporter.report(
         phase: .extracting, fraction: start, processedBytes: 0, totalBytes: workload.bytes,
         completedFiles: 0, totalFiles: workload.files,
         currentFile: (entries.first(where: { !$0.isDirectory && $0.size > 0 })
           ?? entries.first(where: { !$0.isDirectory }))?.path)
-      if let volumes = try snapshotVolumes(for: archive, descriptor: archiveDescriptor) {
-        let snapshotDirectory = transaction.appendingPathComponent("source-" + UUID().uuidString)
-        let source = snapshotDirectory.appendingPathComponent(archive.lastPathComponent)
-        for volume in volumes {
-          try await Self.copyArchive(
-            volume, to: snapshotDirectory.appendingPathComponent(volume.lastPathComponent))
-        }
-        let descriptor = try await readArchive(source, password: password, in: transaction)
+      let volumes = try volumes(of: archive, descriptor: archiveDescriptor)
+      let fingerprints = try volumes.map { try FileFingerprint($0) }
+      if archiveDescriptor.isMultipart {
+        // Отпечаток сеанса есть только у первого тома: остальные могли измениться после открытия.
+        let descriptor = try await readArchive(archive, password: password, in: transaction)
         guard descriptor.entries == archiveDescriptor.entries else {
           throw ArchiveError.archiveChanged
         }
-        let list = transaction.appendingPathComponent("extract.list")
-        try Self.writeNameList(entries.map(\.path), to: list)
-        let secret = try EnginePassword.reading(password)
-        try await runner(.background).run(
-          arguments: ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", "-scsUTF-8"] + secret.arguments + [
-            "-bsp2", "-i@" + list.path, "-o" + output.path, "--", source.path,
-          ], input: secret.input, outputURL: transaction.appendingPathComponent("extract.log"),
-          limit: 32 * 1024 * 1024,
-          progress: reporter.engine(
-            phase: .extracting, from: start, to: 0.98, totalBytes: workload.bytes,
-            totalFiles: workload.files),
-          validateOutput: { try manifest.validate(output, complete: false) })
-      } else {
-        // shortcut: неизвестные схемы multipart читаются через stdout; batch требует точного списка томов.
-        var completedBytes: UInt64 = 0
-        var completedFiles = 0
-        for entry in entries {
-          try Task.checkCancellation()
-          let target = output.appendingPathComponent(entry.path)
-          try manager.createDirectory(
-            at: entry.isDirectory ? target : target.deletingLastPathComponent(),
-            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-          if !entry.isDirectory {
-            let lower = start + Double(completedFiles) / Double(workload.files) * (0.98 - start)
-            let upper = start + Double(completedFiles + 1) / Double(workload.files) * (0.98 - start)
-            try await extractFile(
-              entry, from: archive, to: target, password: password,
-              progress: reporter.engine(
-                phase: .extracting, from: lower, to: upper, totalBytes: workload.bytes,
-                baseBytes: completedBytes, itemBytes: entry.size, completedFiles: completedFiles,
-                totalFiles: workload.files, currentFile: entry.path))
-            completedBytes += entry.size
-            completedFiles += 1
-          }
+      }
+      let list = transaction.appendingPathComponent("extract.list")
+      try Self.writeNameList(entries.map(\.path), to: list)
+      let secret = try EnginePassword.reading(password)
+      try await runner(.background).run(
+        arguments: ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", "-scsUTF-8"] + secret.arguments + [
+          "-bsp2", "-i@" + list.path, "-o" + output.path, "--", archive.path,
+        ], input: secret.input, outputURL: transaction.appendingPathComponent("extract.log"),
+        limit: 32 * 1024 * 1024,
+        progress: reporter.engine(
+          phase: .extracting, from: start, to: 0.98, totalBytes: workload.bytes,
+          totalFiles: workload.files),
+        validateOutput: { try manifest.validate(output, complete: false) })
+      if archiveDescriptor.isMultipart {
+        guard try volumes.map({ try FileFingerprint($0) }) == fingerprints else {
+          throw ArchiveError.archiveChanged
         }
       }
     }
+    try await BlockingWork.run(priority: .utility) {
+      try Self.restoreAttributes(
+        entries, manifest: manifest, in: output, quarantineSource: quarantineSource)
+    }
+  }
+
+  /// Сверяет извлечённые файлы со списком и переносит на них quarantine, даты и права.
+  private static func restoreAttributes(
+    _ entries: [ArchiveEntry], manifest: ArchiveExtractionManifest, in output: URL,
+    quarantineSource: URL
+  ) throws {
     let extracted = try manifest.validate(output, complete: true)
+    let quarantine = try Quarantine(of: quarantineSource)
+    // Запись расширенного атрибута требует прав на файл, поэтому права архива ставятся после неё.
     for path in extracted {
       try Task.checkCancellation()
-      try Quarantine.copy(from: quarantineSource, to: output.appendingPathComponent(path))
+      try quarantine?.apply(to: output.path + "/" + path)
     }
-    for entry in entries.sorted(by: { $0.path.count > $1.path.count })
-    where extracted.contains(entry.path) {
+    // Сначала вложенные объекты: изменение содержимого обновило бы дату уже готовой папки.
+    let deepestFirst = entries.filter { extracted.contains($0.path) }
+      .map { (entry: $0, length: $0.path.utf8.count) }
+      .sorted { $0.length > $1.length }
+    for (entry, _) in deepestFirst {
       try Task.checkCancellation()
-      let target = output.appendingPathComponent(entry.path)
       var attributes: [FileAttributeKey: Any] = [:]
       if let date = entry.modifiedAt { attributes[.modificationDate] = date }
       if let date = entry.createdAt { attributes[.creationDate] = date }
       if let mode = entry.permissions, let value = Self.permissions(from: mode) {
         attributes[.posixPermissions] = value
       }
-      try manager.setAttributes(attributes, ofItemAtPath: target.path)
+      guard !attributes.isEmpty else { continue }
+      try FileManager.default.setAttributes(
+        attributes, ofItemAtPath: output.path + "/" + entry.path)
     }
-    try Quarantine.copy(from: quarantineSource, to: output)
+    try quarantine?.apply(to: output.path)
   }
 }
 
