@@ -144,19 +144,29 @@ final class ArchiveBrowserLayoutTests: XCTestCase, @unchecked Sendable {
     let content = try XCTUnwrap(split.arrangedSubviews.first)
     let expandedWidth = content.frame.width
     let collapsedWidth = split.bounds.width
-    for visible in [false, true] {
-      host.rootView = workspace(visible)
-      var widths: [CGFloat] = []
-      for _ in 0..<40 {
-        try await Task.sleep(for: .milliseconds(10))
-        widths.append(content.frame.width)
+    // Занятый компьютер может остановить процесс на всё время анимации, и промежуточные размеры
+    // пройдут незамеченными. Поэтому переключение повторяется, пока они не будут замечены.
+    var observed: [Bool: [CGFloat]] = [:]
+    var animated: Set<Bool> = []
+    for _ in 0..<5 where animated.count < 2 {
+      for visible in [false, true] {
+        host.rootView = workspace(visible)
+        var widths: [CGFloat] = []
+        for _ in 0..<40 {
+          try await Task.sleep(for: .milliseconds(10))
+          widths.append(content.frame.width)
+        }
+        observed[visible] = widths
+        if widths.contains(where: { $0 > expandedWidth + 2 && $0 < collapsedWidth - 2 }) {
+          animated.insert(visible)
+        }
+        XCTAssertEqual(
+          content.frame.width, visible ? expandedWidth : collapsedWidth, accuracy: 2)
       }
-      XCTAssertTrue(
-        widths.contains { $0 > expandedWidth + 2 && $0 < collapsedWidth - 2 },
-        "Переключение должно проходить через промежуточные размеры: \(widths)")
-      XCTAssertEqual(
-        content.frame.width, visible ? expandedWidth : collapsedWidth, accuracy: 2)
     }
+    XCTAssertEqual(
+      animated, [false, true],
+      "Переключение должно проходить через промежуточные размеры: \(observed)")
   }
 
   @MainActor
