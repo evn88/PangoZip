@@ -14,9 +14,10 @@ final class OperationIsland {
   /// Показывает или обновляет строку операции; место выбирается один раз при первом показе.
   func show(_ phase: DropIslandModel.Phase, title: String, subtitle: String, fraction: Double?) {
     hideTask?.cancel()
-    model.title = title
-    model.subtitle = subtitle
-    model.fraction = fraction
+    // Присваивание того же значения тоже перерисовало бы остров.
+    model.update(\.title, to: title)
+    model.update(\.subtitle, to: subtitle)
+    model.update(\.fraction, to: fraction)
     guard model.phase != phase else { return }
     let panel = self.panel ?? makePanel()
     self.panel = panel

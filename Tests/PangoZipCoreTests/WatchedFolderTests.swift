@@ -193,6 +193,22 @@ final class WatchedFolderTests: XCTestCase {
     XCTAssertFalse(OwnOutputRegistry.shared.contains(root.appendingPathComponent("other.zip")))
   }
 
+  /// Набор файлов (тома, tar.gz) тоже считается собственным результатом: иначе наблюдаемая
+  /// папка сразу распаковала бы архив, который в неё только что сохранили.
+  func testPublishedSetIsRegistered() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "pangozip-own-" + UUID().uuidString)
+    let staging = root.appendingPathComponent("staging")
+    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sources = ["working.7z.001", "working.7z.002"].map(staging.appendingPathComponent)
+    for source in sources { try Data("x".utf8).write(to: source) }
+    let targets = try ArchiveOutput.publishSet(
+      [(sources[0], ".7z.001"), (sources[1], ".7z.002")], parent: root, stem: "set")
+    XCTAssertEqual(targets.map(\.lastPathComponent), ["set.7z.001", "set.7z.002"])
+    for target in targets { XCTAssertTrue(OwnOutputRegistry.shared.contains(target)) }
+  }
+
   /// Записи реестра устаревают.
   func testRegistryExpiresEntries() {
     let registry = OwnOutputRegistry()

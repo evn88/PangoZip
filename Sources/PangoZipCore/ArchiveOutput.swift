@@ -70,7 +70,11 @@ enum ArchiveOutput {
         }
         moved += 1
       }
-      guard let code = failure else { return targets }
+      guard let code = failure else {
+        // Без записи в реестр наблюдаемая папка приняла бы собственный архив за новый.
+        for target in targets { OwnOutputRegistry.shared.register(target) }
+        return targets
+      }
       // Откат: возвращаем в транзакцию всё, что успели перенести.
       for index in 0..<moved {
         renamex_np(targets[index].path, items[index].source.path, UInt32(RENAME_EXCL))

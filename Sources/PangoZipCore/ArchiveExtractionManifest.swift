@@ -4,6 +4,8 @@ import Foundation
 /// Сопоставляет вывод движка с заранее проверенными записями и их синтетическими папками.
 struct ArchiveExtractionManifest: Sendable {
   let paths: [String: ArchiveEntry]
+  /// Сколько система может дописать в «._Имя» сверх данных из архива.
+  private static let attributesReserve: UInt64 = 1024 * 1024
 
   /// Отклоняет ссылки, неоднозначные имена и превышение общего лимита до запуска движка.
   init(entries: [ArchiveEntry], maximumBytes: UInt64) throws {
@@ -37,23 +39,34 @@ struct ArchiveExtractionManifest: Sendable {
   @discardableResult
   func validate(_ directory: URL, complete: Bool) throws -> Set<String> {
     var seen: Set<String> = []
-    func visit(_ parent: URL, prefix: String) throws {
+    func visit(_ parent: String, prefix: String) throws {
       try Task.checkCancellation()
-      for child in try FileManager.default.contentsOfDirectory(
-        at: parent, includingPropertiesForKeys: nil)
-      {
-        let path = prefix.isEmpty ? child.lastPathComponent : prefix + "/" + child.lastPathComponent
-        guard let entry = paths[path] else { throw ArchiveError.extractionMismatch }
+      for name in try DirectoryNames.list(parent) {
+        let path = prefix + name
+        let child = parent + "/" + name
         var status = stat()
-        guard lstat(child.path, &status) == 0 else { throw CocoaError(.fileReadUnknown) }
+        guard lstat(child, &status) == 0 else { throw CocoaError(.fileReadUnknown) }
         let type = status.st_mode & S_IFMT
+        // «._Имя» рядом с заявленным «Имя» хранит его атрибуты. На томах без расширенных
+        // атрибутов такой файл создаёт и дополняет сама система, поэтому со списком сверяется
+        // только его тип, а размер ограничен с запасом на атрибуты.
+        if let owner = DirectoryNames.appleDoubleOwner(of: name), paths[prefix + owner] != nil {
+          guard type == S_IFREG, status.st_nlink == 1 else {
+            throw ArchiveError.unsupportedExtraction
+          }
+          let declared = paths[path]?.size ?? 0
+          guard UInt64(max(0, status.st_size)) <= declared.addingClamped(Self.attributesReserve)
+          else { throw ArchiveError.outputLimit }
+          continue
+        }
+        guard let entry = paths[path] else { throw ArchiveError.extractionMismatch }
         guard type == (entry.isDirectory ? S_IFDIR : S_IFREG),
           entry.isDirectory || status.st_nlink == 1
         else { throw ArchiveError.unsupportedExtraction }
         // Права архива применяются после quarantine; до этого staging должен оставаться доступным.
         let permissions: mode_t = entry.isDirectory ? 0o700 : 0o600
         if status.st_mode & 0o7777 != permissions,
-          fchmodat(AT_FDCWD, child.path, permissions, AT_SYMLINK_NOFOLLOW) != 0
+          fchmodat(AT_FDCWD, child, permissions, AT_SYMLINK_NOFOLLOW) != 0
         {
           throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
@@ -66,24 +79,31 @@ struct ArchiveExtractionManifest: Sendable {
           }
         }
         seen.insert(path)
-        if entry.isDirectory { try visit(child, prefix: path) }
+        if entry.isDirectory { try visit(child, prefix: path + "/") }
       }
     }
-    try visit(directory, prefix: "")
+    try visit(directory.path, prefix: "")
     if complete {
-      // 7zz в macOS превращает AppleDouble «._Имя» в расширенные атрибуты соседнего «Имя».
-      let missing = Set(paths.keys).subtracting(seen).filter { path in
-        guard let entry = paths[path], !entry.isDirectory else { return true }
-        let name = (path as NSString).lastPathComponent
-        guard name.hasPrefix("._"), name.count > 2 else { return true }
-        let parent = (path as NSString).deletingLastPathComponent
-        let sibling = parent.isEmpty ? String(name.dropFirst(2)) : parent + "/" + name.dropFirst(2)
-        return !seen.contains(sibling)
+      let isComplete = paths.keys.allSatisfy { path in
+        if seen.contains(path) { return true }
+        // AppleDouble мог стать расширенными атрибутами своего файла и отдельно не появиться.
+        let slash = path.lastIndex(of: "/")
+        let name = slash.map { String(path[path.index(after: $0)...]) } ?? path
+        guard let owner = DirectoryNames.appleDoubleOwner(of: name),
+          paths[path]?.isDirectory == false
+        else { return false }
+        return seen.contains((slash.map { String(path[...$0]) } ?? "") + owner)
       }
-      guard missing.isEmpty, seen.isSubset(of: Set(paths.keys)) else {
-        throw ArchiveError.extractionMismatch
-      }
+      guard isComplete else { throw ArchiveError.extractionMismatch }
     }
     return seen
+  }
+}
+
+extension UInt64 {
+  /// Сумма, которая при переполнении останавливается на максимуме.
+  fileprivate func addingClamped(_ other: UInt64) -> UInt64 {
+    let sum = addingReportingOverflow(other)
+    return sum.overflow ? .max : sum.partialValue
   }
 }

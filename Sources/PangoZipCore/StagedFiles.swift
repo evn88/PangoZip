@@ -62,11 +62,11 @@ enum StagedFiles {
     } else if type == .typeDirectory {
       try manager.createDirectory(
         at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      for child in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
-        if skippingSystemFiles, SystemFiles.isSystemName(child.lastPathComponent) { continue }
-        try ArchiveListing.validatePath(child.lastPathComponent)
+      for child in try DirectoryNames.list(source.path) {
+        if skippingSystemFiles, SystemFiles.isSystemName(child) { continue }
+        try ArchiveListing.validatePath(child)
         try copyBlocking(
-          child, to: destination.appendingPathComponent(child.lastPathComponent),
+          source.appendingPathComponent(child), to: destination.appendingPathComponent(child),
           skippingSystemFiles: skippingSystemFiles)
       }
     } else {

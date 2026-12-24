@@ -985,9 +985,10 @@ extension ArchiveService {
       totalBytes: workload.bytes, completedFiles: workload.files, totalFiles: workload.files)
     _ = try await checkedState(session)
     try Task.checkCancellation()
+    let children = try DirectoryNames.listWithoutCompanions(output.path).map {
+      output.appendingPathComponent($0)
+    }
     if createsSubfolder {
-      let children = try FileManager.default.contentsOfDirectory(
-        at: output, includingPropertiesForKeys: nil)
       let result: URL
       if smartExtraction, children.count == 1, let only = children.first {
         // Один объект в корне: обёртка с именем архива только добавила бы лишний уровень.
@@ -1002,9 +1003,7 @@ extension ArchiveService {
         totalBytes: workload.bytes, completedFiles: workload.files, totalFiles: workload.files)
       return result
     }
-    for child in try FileManager.default.contentsOfDirectory(
-      at: output, includingPropertiesForKeys: nil)
-    {
+    for child in children {
       _ = try ArchiveOutput.publish(
         child, proposed: parent.appendingPathComponent(child.lastPathComponent),
         isDirectory: try FileFingerprint(child).type == .typeDirectory)

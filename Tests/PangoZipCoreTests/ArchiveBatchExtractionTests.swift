@@ -251,6 +251,57 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     try await service.close(session)
   }
 
+  /// Архивы Finder хранят атрибуты в «__MACOSX/._Имя», где самого «Имя» рядом нет. Такой файл
+  /// извлекается наравне с остальными, а не считается пропавшим.
+  func testFinderArchiveWithAppleDoubleEntriesExtracts() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = root.appendingPathComponent("docs/file17")
+    let value = Data("value".utf8)
+    XCTAssertEqual(
+      value.withUnsafeBytes {
+        setxattr(file.path, "com.example.pangozip", $0.baseAddress, $0.count, 0, 0)
+      }, 0)
+    let archive = root.appendingPathComponent("finder.zip")
+    try run(
+      URL(fileURLWithPath: "/usr/bin/ditto"),
+      arguments: ["-c", "-k", "--sequesterRsrc", "--keepParent", "docs", archive.path], in: root)
+    let service = ArchiveService(executableURL: engine)
+    let session = try await service.open(archive)
+    XCTAssertTrue(session.entries.contains { $0.path == "__MACOSX/docs/._file17" })
+    let output = try await service.extractArchive(
+      archive, directory: root.appendingPathComponent("output"))
+    XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("docs/file17")), Data([17]))
+    XCTAssertEqual(
+      try DirectoryNames.list(output.appendingPathComponent("__MACOSX/docs").path), ["._file17"])
+    await service.cleanup()
+  }
+
+  /// «._Имя» рядом с заявленным файлом создаёт и сама система, поэтому он не мешает проверке;
+  /// незаявленный файл и ссылка под таким именем по-прежнему отклоняются.
+  func testManifestToleratesOnlyRegularAppleDoubleCompanions() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let manifest = try ArchiveExtractionManifest(
+      entries: [ArchiveEntry(path: "file", size: 1)], maximumBytes: 10)
+    try Data("1".utf8).write(to: root.appendingPathComponent("file"))
+    let companion = root.appendingPathComponent("._file")
+    try Data("attributes".utf8).write(to: companion)
+    XCTAssertEqual(try manifest.validate(root, complete: true), ["file"])
+    try FileManager.default.removeItem(at: companion)
+    try FileManager.default.createSymbolicLink(
+      atPath: companion.path, withDestinationPath: "/etc/hosts")
+    XCTAssertThrowsError(try manifest.validate(root, complete: true)) {
+      XCTAssertEqual($0 as? ArchiveError, .unsupportedExtraction)
+    }
+    try FileManager.default.removeItem(at: companion)
+    try Data("1".utf8).write(to: root.appendingPathComponent("._other"))
+    XCTAssertThrowsError(try manifest.validate(root, complete: true)) {
+      XCTAssertEqual($0 as? ArchiveError, .extractionMismatch)
+    }
+  }
+
   /// Создаёт solid-архив с маленькими файлами, пустым каталогом и буквальным wildcard.
   private func fixture() throws -> URL {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
