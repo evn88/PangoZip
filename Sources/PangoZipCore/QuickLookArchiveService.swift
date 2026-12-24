@@ -19,15 +19,9 @@ public actor QuickLookArchiveService {
     guard url.isFileURL else { throw ArchiveError.invalidArchive }
     let fingerprint = try FileFingerprint(url)
     guard fingerprint.type == .typeRegular else { throw ArchiveError.invalidArchive }
-    let task = Task.detached(priority: .userInitiated) {
+    let listing = try await BlockingWork.run {
       try QuickLookReader(url: url, password: password, timeLimit: 120).scan()
     }
-    let listing = try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
-    }
-    try Task.checkCancellation()
     guard try fingerprint == FileFingerprint(url) else { throw ArchiveError.archiveChanged }
     let session = ArchiveSession(
       id: UUID(), url: url, entries: listing.entries,
@@ -68,17 +62,11 @@ public actor QuickLookArchiveService {
     let transaction = try workspace.transactionDirectory(nextTo: destination)
     defer { try? workspace.removeTransaction(transaction) }
     let output = transaction.appendingPathComponent("contents")
-    let task = Task.detached(priority: .userInitiated) {
+    try await BlockingWork.run {
       let listing = try QuickLookReader(url: session.url, password: password).scan(
         output: output, selectedPath: path, isDirectory: isDirectory)
       guard listing.entries == state.session.entries else { throw ArchiveError.archiveChanged }
     }
-    try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
-    }
-    try Task.checkCancellation()
     guard try state.fingerprint == FileFingerprint(session.url) else {
       throw ArchiveError.archiveChanged
     }

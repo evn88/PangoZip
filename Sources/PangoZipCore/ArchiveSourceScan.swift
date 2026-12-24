@@ -28,7 +28,7 @@ struct ArchiveSourceScan: Sendable, Equatable {
     let (counts, continuation) = AsyncStream<Int>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let report: (@Sendable (Int) -> Void)? =
       progress == nil ? nil : { @Sendable value in _ = continuation.yield(value) }
-    let task = Task.detached(priority: .userInitiated) {
+    let task = BlockingWork.start {
       defer { continuation.finish() }
       var walker = Walker(skipsSystemFiles: skippingSystemFiles, report: report)
       for source in sources {
