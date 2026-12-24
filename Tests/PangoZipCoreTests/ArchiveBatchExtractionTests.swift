@@ -272,8 +272,10 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     let output = try await service.extractArchive(
       archive, directory: root.appendingPathComponent("output"))
     XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("docs/file17")), Data([17]))
-    XCTAssertEqual(
-      try DirectoryNames.list(output.appendingPathComponent("__MACOSX/docs").path), ["._file17"])
+    // Система помечает происхождение новых файлов, и ditto пишет «._» также для соседей.
+    XCTAssertTrue(
+      try DirectoryNames.list(output.appendingPathComponent("__MACOSX/docs").path)
+        .contains("._file17"))
     await service.cleanup()
   }
 
