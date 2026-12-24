@@ -370,6 +370,40 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     await service.cleanup()
   }
 
+  /// Папка со своим значком содержит файл «Icon\r». Архив с ней открывается, распаковывается
+  /// и меняется, хотя список имён для движка нельзя записать с таким именем построчно.
+  func testFolderIconIsExtractedAddedAndDeleted() async throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let docs = root.appendingPathComponent("docs")
+    try Data("icon".utf8).write(to: docs.appendingPathComponent("Icon\r"))
+    try Data("plain".utf8).write(to: docs.appendingPathComponent("Icon"))
+    let service = ArchiveService(executableURL: engine)
+    for format in ["zip", "7z"] {
+      let archive = try await service.createArchive(
+        from: [docs], proposedURL: root.appendingPathComponent("icon." + format), format: format,
+        options: CompressionOptions(format: format, excludesSystemFiles: false))
+      var session = try await service.open(archive)
+      XCTAssertTrue(session.entries.contains { $0.path == "docs/Icon\r" }, format)
+      let output = try await service.extractArchive(
+        archive, directory: root.appendingPathComponent("output")
+      ).appendingPathComponent("docs")
+      XCTAssertEqual(
+        try Data(contentsOf: output.appendingPathComponent("Icon\r")), Data("icon".utf8), format)
+      XCTAssertEqual(
+        try Data(contentsOf: output.appendingPathComponent("Icon")), Data("plain".utf8), format)
+      let exported = try await service.exportSelection(
+        ["docs/Icon\r"], from: session, to: root.appendingPathComponent("output"))
+      XCTAssertEqual(exported.map(\.lastPathComponent), ["Icon\r"], format)
+      try FileManager.default.removeItem(at: XCTUnwrap(exported.first))
+      session = try await service.delete(["docs/Icon\r"], from: session)
+      XCTAssertFalse(session.entries.contains { $0.path == "docs/Icon\r" }, format)
+      XCTAssertTrue(session.entries.contains { $0.path == "docs/Icon" }, format)
+      try await service.close(session)
+    }
+    await service.cleanup()
+  }
+
   /// «._Имя» рядом с заявленным файлом создаёт и сама система, поэтому он не мешает проверке;
   /// незаявленный файл и ссылка под таким именем по-прежнему отклоняются.
   func testManifestToleratesOnlyRegularAppleDoubleCompanions() throws {

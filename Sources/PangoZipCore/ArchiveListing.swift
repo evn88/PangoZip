@@ -12,6 +12,7 @@ public enum ArchiveListing {
   /// и разделителем пути в POSIX оно не является. Запрещены только пути, начинающиеся с буквы
   /// диска Windows («C:…»), и обратный слеш: архивы из Windows используют его как разделитель,
   /// и при распаковке он мог бы стать переходом между папками.
+  /// Из управляющих символов разрешён один: возврат каретки в «Icon\r», файле со значком папки.
   public static func validatePath(_ path: String) throws {
     var path = path
     guard path.withUTF8(isSafe) else { throw ArchiveError.unsafePath }
@@ -28,7 +29,7 @@ public enum ArchiveListing {
     var isASCII = true
     /// Пустой компонент, «.» и «..» запрещены.
     func isComplete() -> Bool { length > 0 && !(length <= 2 && dots == length) }
-    for byte in path {
+    for (index, byte) in path.enumerated() {
       switch byte {
       case 0x2F:
         guard isComplete() else { return false }
@@ -36,6 +37,7 @@ public enum ArchiveListing {
         length = 0
         dots = 0
         continue
+      case 0x0D where endsFolderIcon(path, nameLength: length, at: index): break
       case 0x5C, 0x00...0x1F, 0x7F: return false
       case 0x2E: dots += 1
       case 0x80...: isASCII = false
@@ -46,6 +48,15 @@ public enum ArchiveListing {
     guard isComplete(), components <= 128 else { return false }
     return isASCII
       || !String(decoding: path, as: UTF8.self).unicodeScalars.contains(where: isUnsafe)
+  }
+
+  /// Finder хранит значок папки в файле с именем «Icon\r», а его атрибуты — в «._Icon\r».
+  private static func endsFolderIcon(
+    _ path: UnsafeBufferPointer<UInt8>, nameLength: Int, at index: Int
+  ) -> Bool {
+    guard index + 1 == path.count || path[index + 1] == 0x2F else { return false }
+    let name = path[index - nameLength..<index]
+    return name.elementsEqual("Icon".utf8) || name.elementsEqual("._Icon".utf8)
   }
 
   /// Управляющие символы C1 и знаки, меняющие направление текста: с ними «gpj.exe» выглядит как

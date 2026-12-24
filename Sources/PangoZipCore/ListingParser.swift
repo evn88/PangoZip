@@ -75,6 +75,7 @@ struct ListingParser {
     }
   }
 
+  private static let icon = Array("Icon\r".utf8)
   private let bytes: UnsafeBufferPointer<UInt8>
   private var keys = Field.allCases.map { Key($0.name, isAdditional: $0.isAdditional) }
   private var lookup: [String: Int]
@@ -106,7 +107,11 @@ struct ListingParser {
       let found = memchr(bytes.baseAddress! + start, 0x0A, bytes.count - start)
       var end = found.map { UnsafeRawPointer(bytes.baseAddress!).distance(to: $0) } ?? bytes.count
       position = end + 1
-      if end > start, bytes[end - 1] == 0x0D { end -= 1 }
+      // У «Icon\r», файла со значком папки, возврат каретки — часть имени, а не конец строки.
+      if end > start, bytes[end - 1] == 0x0D, !bytes[start..<end].suffix(5).elementsEqual(Self.icon)
+      {
+        end -= 1
+      }
       if start == end {
         try finishEntry()
       } else {

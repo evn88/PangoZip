@@ -370,15 +370,14 @@ public actor ArchiveService {
       }
       savedEdits = edits
     }
-    let list = transaction.appendingPathComponent("items.list")
-    try Self.writeNameList(names, to: list)
-    var arguments =
-      [
-        // «-sae» оставляет имя архива как есть: без него к имени без расширения добавилось бы «.zip».
-        command, "-t" + state.descriptor.format, "-sae", "-spd", "-ssc", "-snl", "-y", "-scsUTF-8",
-        "-bsp0",
-        "-i@" + list.path,
-      ] + writePassword.arguments
+    let selection = try Self.nameArguments(
+      "-i", names, list: transaction.appendingPathComponent("items.list"))
+    // «-sae» оставляет имя архива как есть: без него к имени без расширения добавилось бы «.zip».
+    var arguments = [
+      command, "-t" + state.descriptor.format, "-sae", "-spd", "-ssc", "-snl", "-y", "-scsUTF-8",
+      "-bsp0",
+    ]
+    arguments += selection + writePassword.arguments
     if encrypted && state.descriptor.format == "7z" { arguments.append("-mhe=on") }
     if encrypted && state.descriptor.format == "zip" {
       arguments.append("-mem=" + state.encryption.zipMethod)
@@ -441,35 +440,29 @@ public actor ArchiveService {
     return snapshot(id: session.id, state: updated)
   }
 
-  /// Точные пути служебных файлов передаются движку списком исключений. Список делит строки
-  /// и по CR, поэтому имена с управляющими символами («Icon\r» у папок со своим значком)
-  /// идут отдельными аргументами.
-  static func exclusionArguments(_ paths: [String], in directory: URL) throws -> [String] {
+  /// Точные имена для движка: `-i` — с чем работать, `-x` — что пропустить. Они передаются
+  /// файлом-списком, но движок делит его строки и по CR, поэтому имена с управляющими символами
+  /// («Icon\r» у папок со своим значком) идут отдельными аргументами.
+  static func nameArguments(_ flag: String, _ names: [String], list: URL) throws -> [String] {
     var listed: [String] = []
     var arguments: [String] = []
     var argumentBytes = 0
-    for path in paths {
-      if path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
-        arguments.append("-x!" + path)
-        argumentBytes += path.utf8.count + 4
+    for name in names {
+      if name.utf8.contains(where: { $0 < 0x20 || $0 == 0x7F }) {
+        arguments.append(flag + "!" + name)
+        argumentBytes += name.utf8.count + 4
       } else {
-        listed.append(path)
+        listed.append(name)
       }
     }
     // Длина командной строки ограничена системой.
     guard argumentBytes <= 128 * 1024 else { throw ArchiveError.unsafePath }
-    if !listed.isEmpty {
-      let list = directory.appendingPathComponent("exclude.list")
-      try writeNameList(listed, to: list)
-      arguments.append("-x@" + list.path)
-    }
-    return arguments
-  }
-
-  /// 7zz обрезает пробелы по краям строк list-файла, поэтому каждое имя берётся в кавычки:
-  /// движок снимает только внешнюю пару, сохраняя пробелы и внутренние кавычки имени.
-  static func writeNameList(_ names: [String], to url: URL) throws {
-    try Data((names.map { "\"" + $0 + "\"" }.joined(separator: "\n") + "\n").utf8).write(to: url)
+    guard !listed.isEmpty else { return arguments }
+    // 7zz обрезает пробелы по краям строк списка, поэтому каждое имя берётся в кавычки:
+    // движок снимает только внешнюю пару, сохраняя пробелы и внутренние кавычки имени.
+    let lines = listed.map { "\"" + $0 + "\"\n" }.joined()
+    try Data(lines.utf8).write(to: list)
+    return [flag + "@" + list.path] + arguments
   }
 
   /// Согласованная замена сравнивает fingerprint непосредственно перед атомарной публикацией.
@@ -778,9 +771,10 @@ extension ArchiveService {
       sources, skippingSystemFiles: compression.excludesSystemFiles, progress: counting)
     let bytes = scan.bytes
     let files = scan.files
-    let list = transaction.appendingPathComponent("items.list")
-    try Self.writeNameList(sources.map(\.url.path), to: list)
-    let exclusions = try Self.exclusionArguments(scan.excluded, in: transaction)
+    let inclusions = try Self.nameArguments(
+      "-i", sources.map(\.url.path), list: transaction.appendingPathComponent("items.list"))
+    let exclusions = try Self.nameArguments(
+      "-x", scan.excluded, list: transaction.appendingPathComponent("exclude.list"))
     let settings = CompressionOptions(
       format: format, level: compression.level, solid: compression.solid,
       threads: compression.threads, volumeSizeMB: compression.volumeSizeMB,
@@ -799,8 +793,7 @@ extension ArchiveService {
     let secret = try EnginePassword.writing(password)
     // -r- отключает рекурсивный поиск по имени: без него объект с «*» или «?» в имени искался бы
     // во всех вложенных папках своего родителя. Содержимое выбранных папок добавляется целиком.
-    let selection =
-      ["-spd", "-ssc", "-snl", "-r-", "-scsUTF-8", "-i@" + list.path] + exclusions
+    let selection = ["-spd", "-ssc", "-snl", "-r-", "-scsUTF-8"] + inclusions + exclusions
     let engineProgress = reporter.engine(
       phase: .compressing, from: 0, to: 0.9, totalBytes: bytes, totalFiles: files,
       outputURL: measured)
@@ -1180,13 +1173,13 @@ extension ArchiveService {
       let latest = try await readArchive(archive, password: password, in: directory)
       guard latest.entries == archiveDescriptor.entries else { throw ArchiveError.archiveChanged }
     }
-    let list = directory.appendingPathComponent("extract.list")
-    try Self.writeNameList(entries.map(\.path), to: list)
     let secret = try EnginePassword.reading(password)
-    let arguments =
-      ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", progress == nil ? "-bsp0" : "-bsp2"]
-      + ["-scsUTF-8"] + secret.arguments
-      + ["-i@" + list.path, "-o" + output.path, "--", archive.path]
+    var arguments = ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", "-scsUTF-8"]
+    arguments.append(progress == nil ? "-bsp0" : "-bsp2")
+    arguments += secret.arguments
+    arguments += try Self.nameArguments(
+      "-i", entries.map(\.path), list: directory.appendingPathComponent("extract.list"))
+    arguments += ["-o" + output.path, "--", archive.path]
     try await runner(.background).run(
       arguments: arguments, input: secret.input,
       outputURL: directory.appendingPathComponent("extract.log"), limit: 32 * 1024 * 1024,

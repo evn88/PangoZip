@@ -39,6 +39,19 @@ final class ArchiveSafetyTests: XCTestCase {
     }
   }
 
+  /// Finder хранит значок папки в файле «Icon\r»: это единственное имя с управляющим символом.
+  func testAcceptsOnlyFolderIconAmongNamesWithCarriageReturn() throws {
+    for path in ["Icon\r", "docs/Icon\r", "__MACOSX/docs/._Icon\r", "Icon\r/file"] {
+      XCTAssertNoThrow(try ArchiveListing.validatePath(path), path)
+    }
+    for path in ["\r", "Icon\r\r", "MyIcon\r", "docs/Icon\r.txt", "a\r", "Ico\rn", "icon\r"] {
+      XCTAssertThrowsError(try ArchiveListing.validatePath(path), path)
+    }
+    let entries = try ArchiveListing.parse(
+      "Path = docs/Icon\r\nSize = 0\n\nPath = docs/Icon\nSize = 1\n\n")
+    XCTAssertEqual(entries.map(\.path), ["docs/Icon\r", "docs/Icon"])
+  }
+
   /// Проверяет, что пустые поля ссылки не превращают обычный TAR-файл в ссылку.
   func testTarRegularFileWithEmptyLinkMetadataIsPreviewable() throws {
     let entries = try ArchiveListing.parse(
