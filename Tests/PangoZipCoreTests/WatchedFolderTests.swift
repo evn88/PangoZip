@@ -38,8 +38,10 @@ final class WatchedFolderTests: XCTestCase {
 
   /// Правила сохраняются в UserDefaults и читаются оттуда же.
   func testStorePersistsToUserDefaults() throws {
-    let suite = "pangozip-watch-" + UUID().uuidString
+    // Имя постоянное: macOS оставляет от каждого домена пустой файл в папке настроек.
+    let suite = "pangozip-watch-preferences"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.removePersistentDomain(forName: suite)
     defer { defaults.removePersistentDomain(forName: suite) }
     XCTAssertEqual(WatchedFolderStore.load(from: defaults), [])
     let rules = [rule()]

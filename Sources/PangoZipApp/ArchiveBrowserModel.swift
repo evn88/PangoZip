@@ -340,8 +340,12 @@ final class ArchiveBrowserModel: ObservableObject {
       return
     }
     let generation = sessionGeneration
+    // Пока запрос набирают, каждая буква отменяет поиск по предыдущим: ждём короткую паузу, чтобы
+    // не заполнять таблицу десятками тысяч строк, которые тут же сменятся.
+    let delay: Duration = filter.query.isEmpty ? .zero : .milliseconds(100)
     searchTask = Task.detached(priority: .userInitiated) { [weak self] in
-      guard let roots = try? filter.nodes(of: session) else { return }
+      try? await Task.sleep(for: delay)
+      guard !Task.isCancelled, let roots = try? filter.nodes(of: session) else { return }
       await self?.finishSearch(roots, matching: filter, generation: generation)
     }
   }

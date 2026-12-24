@@ -65,6 +65,10 @@ final class TablePerformanceTests: XCTestCase {
         coordinator.update(view)
       }
     }
+    while model.visibleContents.filter.query != "отчёт" {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    report("table show 100k found") { coordinator.update(view) }
     _ = await model.requestTermination()
   }
 

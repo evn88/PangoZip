@@ -14,16 +14,30 @@ final class OperationProgressState: ObservableObject {
   }
 }
 
-/// Кольцо с процентом на кнопке очереди.
+/// Кольцо с процентом на кнопке очереди. Ширина всегда рассчитана на «100%»: иначе с каждой новой
+/// цифрой сдвигались бы соседние кнопки панели.
 struct OperationProgressBadge: View {
   @ObservedObject var progress: OperationProgressState
 
   var body: some View {
-    if let fraction = progress.fraction {
+    ZStack {
+      ring(1).hidden()
+      if let fraction = progress.fraction {
+        ring(fraction)
+      } else {
+        ProgressView().controlSize(.small)
+      }
+    }
+  }
+
+  private func ring(_ fraction: Double) -> some View {
+    HStack(spacing: 6) {
       OperationProgressRing(fraction: fraction)
-      Text("\(Int((fraction * 100).rounded(.down)))%").monospacedDigit().foregroundStyle(.white)
-    } else {
-      ProgressView().controlSize(.small)
+      ZStack(alignment: .trailing) {
+        Text(verbatim: "100%").hidden()
+        Text(verbatim: "\(Int((fraction * 100).rounded(.down)))%").foregroundStyle(.white)
+      }
+      .monospacedDigit()
     }
   }
 }
