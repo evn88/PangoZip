@@ -125,11 +125,11 @@ final class ArchiveDraftTests: XCTestCase, @unchecked Sendable {
       from: [source], proposedURL: root.appendingPathComponent("other.zip"), format: "zip")
     let loose = try file("loose.txt")
     let model = ArchiveBrowserModel(service: service)
+    // В первый раз пользователь отказывается, во второй соглашается.
     var asked: [Int] = []
-    var answer = false
     model.confirmDiscardingDraft = { count in
       asked.append(count)
-      return answer
+      return asked.count > 1
     }
     model.receiveDroppedFiles([loose])
     model.open(archive)
@@ -137,7 +137,6 @@ final class ArchiveDraftTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(asked, [1])
     XCTAssertEqual(model.draft, [loose.standardizedFileURL])
     XCTAssertNil(model.session)
-    answer = true
     model.open(archive)
     while model.isBusy { await Task.yield() }
     XCTAssertEqual(asked, [1, 1])
