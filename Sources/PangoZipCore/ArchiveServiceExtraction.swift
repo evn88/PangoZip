@@ -60,7 +60,7 @@ extension ArchiveService {
     // Отдельной проверки перед распаковкой нет: движок сверяет контрольную сумму каждого файла
     // при записи, а до успешного конца файлы лежат в закрытом временном каталоге.
     try await extractEntries(
-      descriptor.entries, from: source, archiveDescriptor: descriptor, to: output,
+      descriptor.entries, roots: nil, from: source, archiveDescriptor: descriptor, to: output,
       in: transaction, password: password, quarantineSource: url, maximumBytes: maximumBytes,
       reporter: reporter, start: extractionStart)
     await reporter.reportFinalizing(0.99, of: workload)
@@ -114,7 +114,7 @@ extension ArchiveService {
     defer { try? workspace.removeTransaction(transaction) }
     let output = transaction.appendingPathComponent("contents")
     try await extractEntries(
-      entries, from: state.source, archiveDescriptor: state.descriptor, to: output,
+      entries, roots: roots, from: state.source, archiveDescriptor: state.descriptor, to: output,
       in: transaction, password: password, quarantineSource: state.url,
       maximumBytes: maximumBytes, reporter: reporter, start: 0)
     let workload = try ArchiveWorkload(entries: entries)
@@ -161,7 +161,7 @@ extension ArchiveService {
     defer { try? workspace.removeTransaction(transaction) }
     let contents = transaction.appendingPathComponent("contents")
     try await extractEntries(
-      entries, from: state.source, archiveDescriptor: state.descriptor, to: contents,
+      entries, roots: [path], from: state.source, archiveDescriptor: state.descriptor, to: contents,
       in: transaction, password: password, quarantineSource: state.url,
       maximumBytes: maximumBytes, reporter: reporter, start: 0)
     let output = contents.appendingPathComponent(path)
@@ -182,11 +182,15 @@ extension ArchiveService {
 
   /// Запускает движок один раз на всю выборку; `progress` получает долю этого запуска.
   ///
+  /// `names` — что извлечь; папка в списке означает всё её содержимое, nil — весь архив. Список
+  /// должен быть коротким: движок сверяет с ним каждую запись, и на папке в сто тысяч файлов
+  /// перечисление их всех стоило бы дороже самой распаковки.
+  ///
   /// Архив читается с места: копия перед распаковкой удваивала бы чтение и запись на диск.
   /// Замену архива во время работы ловит сверка отпечатков до публикации (её же повторяет
   /// `checkedState` вызывающей операции), а незаявленные файлы отклоняет manifest.
   func extract(
-    _ manifest: ArchiveExtractionManifest, of entries: [ArchiveEntry], from archive: URL,
+    _ manifest: ArchiveExtractionManifest, names: [String]?, from archive: URL,
     archiveDescriptor: Descriptor, to output: URL, in directory: URL, password: String,
     progress: (@Sendable (EngineProgressUpdate) async -> Void)?
   ) async throws {
@@ -201,8 +205,10 @@ extension ArchiveService {
     var arguments = ["x", "-spd", "-ssc", "-r-", "-y", "-bso0", "-scsUTF-8"]
     arguments.append(progress == nil ? "-bsp0" : "-bsp2")
     arguments += secret.arguments
-    arguments += try Self.nameArguments(
-      "-i", entries.map(\.path), list: directory.appendingPathComponent("extract.list"))
+    if let names {
+      arguments += try Self.nameArguments(
+        "-i", names, list: directory.appendingPathComponent("extract.list"))
+    }
     arguments += ["-o" + output.path, "--", archive.path]
     try await runner(.background).run(
       arguments: arguments, input: secret.input,
@@ -217,10 +223,11 @@ extension ArchiveService {
   }
 
   /// Извлекает записи в закрытый временный каталог и возвращает файлам их даты и права.
+  /// `roots` — выбранные объекты, внутри которых лежат все записи; nil — выбран весь архив.
   func extractEntries(
-    _ entries: [ArchiveEntry], from archive: URL, archiveDescriptor: Descriptor, to output: URL,
-    in transaction: URL, password: String, quarantineSource: URL, maximumBytes: UInt64,
-    reporter: ArchiveProgressReporter, start: Double
+    _ entries: [ArchiveEntry], roots: [String]?, from archive: URL,
+    archiveDescriptor: Descriptor, to output: URL, in transaction: URL, password: String,
+    quarantineSource: URL, maximumBytes: UInt64, reporter: ArchiveProgressReporter, start: Double
   ) async throws {
     let manifest = try ArchiveExtractionManifest(entries: entries, maximumBytes: maximumBytes)
     try FileManager.default.createDirectory(
@@ -233,7 +240,7 @@ extension ArchiveService {
         currentFile: (entries.first(where: { !$0.isDirectory && $0.size > 0 })
           ?? entries.first(where: { !$0.isDirectory }))?.path)
       try await extract(
-        manifest, of: entries, from: archive, archiveDescriptor: archiveDescriptor, to: output,
+        manifest, names: roots, from: archive, archiveDescriptor: archiveDescriptor, to: output,
         in: transaction, password: password,
         progress: reporter.engine(
           phase: .extracting, from: start, to: 0.98, totalBytes: workload.bytes,

@@ -109,6 +109,28 @@ final class PerformanceTests: XCTestCase, @unchecked Sendable {
     await service.cleanup()
   }
 
+  /// Десятки тысяч файлов в одной папке: движок ищет имя каждой записи среди переданных ему.
+  func testFlatFolder() async throws {
+    let root = try makeDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let input = root.appendingPathComponent("Input")
+    try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
+    for file in 0..<40_000 {
+      try Data("\(file)".utf8).write(to: input.appendingPathComponent("photo-\(file).txt"))
+    }
+    let archive = root.appendingPathComponent("flat.zip")
+    try run(["a", "-mx1", archive.path, "Input"], in: root)
+    let service = ArchiveService(executableURL: engine)
+    _ = try await report("extract 40k files of one folder") {
+      try await service.extractArchive(archive)
+    }
+    let session = try await service.open(archive)
+    _ = try await report("delete folder of 40k files") {
+      try await service.delete(["Input"], from: session)
+    }
+    await service.cleanup()
+  }
+
   private func report<Value>(_ name: String, _ work: () throws -> Value) rethrows -> Value {
     let started = ProcessInfo.processInfo.systemUptime
     let value = try work()

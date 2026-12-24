@@ -96,8 +96,9 @@ extension ArchiveService {
         }
       }
       try await extract(
-        manifest, of: batch, from: state.source, archiveDescriptor: state.descriptor, to: output,
-        in: directory, password: password, progress: extractProgress)
+        manifest, names: batch.map(\.path), from: state.source,
+        archiveDescriptor: state.descriptor, to: output, in: directory, password: password,
+        progress: extractProgress)
       try manifest.validate(output, complete: true)
       for entry in batch {
         let hashed = doneBytes - batchStart

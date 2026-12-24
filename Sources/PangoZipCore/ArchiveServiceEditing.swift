@@ -280,14 +280,14 @@ extension ArchiveService {
   }
 
   private func prepareDeletion(of paths: [String], state: SessionState) throws -> PreparedMutation {
-    let selection = PathSubtrees(
-      try ArchiveSelection.topLevelPaths(paths, entries: state.descriptor.entries))
+    let roots = try ArchiveSelection.topLevelPaths(paths, entries: state.descriptor.entries)
+    let selection = PathSubtrees(roots)
     var change = PreparedMutation(command: "d")
     change.removed = Set(state.entries.keys.filter(selection.contains))
     guard !state.edits.values.contains(where: { change.removed.contains($0.entry.path) }) else {
       throw ArchiveError.activeEdits
     }
-    change.names = change.removed.sorted()
+    change.names = roots
     return change
   }
 
