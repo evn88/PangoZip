@@ -639,8 +639,7 @@ public actor ArchiveService {
   /// Строит независимый снимок интерфейса из текущего списка записей.
   private func snapshot(id: UUID, state: SessionState) -> ArchiveSession {
     ArchiveSession(
-      id: id, url: state.url, entries: state.descriptor.entries,
-      roots: state.descriptor.contents.roots,
+      id: id, url: state.url, contents: state.descriptor.contents,
       format: state.descriptor.format, canModify: state.descriptor.canModify,
       nameEncoding: state.nameEncoding)
   }

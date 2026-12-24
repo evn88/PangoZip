@@ -36,6 +36,12 @@ struct ArchiveContents: Sendable {
   let index: [String: ArchiveEntry]
   let roots: [ArchiveNode]
 
+  init(entries: [ArchiveEntry], index: [String: ArchiveEntry], roots: [ArchiveNode]) {
+    self.entries = entries
+    self.index = index
+    self.roots = roots
+  }
+
   init(listing: Data) throws {
     entries = try listing.withUnsafeBytes {
       try ListingParser.parse($0.bindMemory(to: UInt8.self))

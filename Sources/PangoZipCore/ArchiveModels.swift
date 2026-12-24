@@ -132,18 +132,41 @@ public struct ArchiveSession: Sendable {
   /// Кодировка, из которой перекодированы имена; nil — имена прочитаны как есть.
   public let nameEncoding: ArchiveNameEncoding?
 
+  private let index: [String: ArchiveEntry]
+
   /// Создаёт снимок сеанса; право выполнять операции подтверждает состояние ArchiveService.
   public init(
     id: UUID = UUID(), url: URL, entries: [ArchiveEntry], roots: [ArchiveNode],
     format: String = "unknown", canModify: Bool = false, nameEncoding: ArchiveNameEncoding? = nil
   ) {
-    self.nameEncoding = nameEncoding
+    let index = Dictionary(entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+    self.init(
+      id: id, url: url, contents: ArchiveContents(entries: entries, index: index, roots: roots),
+      format: format, canModify: canModify, nameEncoding: nameEncoding)
+  }
+
+  /// Делит с сервисом уже построенные список, дерево и указатель по пути.
+  init(
+    id: UUID, url: URL, contents: ArchiveContents, format: String, canModify: Bool,
+    nameEncoding: ArchiveNameEncoding?
+  ) {
     self.id = id
     self.url = url
-    self.entries = entries
-    self.roots = roots
+    entries = contents.entries
+    roots = contents.roots
+    index = contents.index
     self.format = format
     self.canModify = canModify
+    self.nameEncoding = nameEncoding
+  }
+
+  /// Находит запись по точному пути без перебора списка.
+  public func entry(at path: String) -> ArchiveEntry? { index[path] }
+
+  /// Оставляет пути, которые есть в архиве, включая папки без собственной записи.
+  public func existing(_ paths: Set<String>) -> Set<String> {
+    let unlisted = paths.filter { index[$0] == nil }
+    return paths.subtracting(ArchiveSelection.missingFolders(among: unlisted, in: entries))
   }
 }
 

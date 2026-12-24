@@ -63,8 +63,14 @@ final class ArchiveBrowserModel: ObservableObject {
 
   func enqueueExtraction(paths: [String], to directory: URL) {
     guard !paths.isEmpty else { return }
-    enqueue(
-      .export(paths, directory), title: L10n.tr("Извлечь…") + " " + paths.joined(separator: ", "))
+    enqueue(.export(paths, directory), title: L10n.tr("Извлечь…") + " " + Self.summary(of: paths))
+  }
+
+  /// Первые имена и общее число: перечень тысяч путей не поместился бы ни в строку, ни в подсказку.
+  private static func summary(of paths: [String]) -> String {
+    let limit = 5
+    let names = paths.prefix(limit).joined(separator: ", ")
+    return paths.count > limit ? names + "… (" + paths.count.formatted() + ")" : names
   }
 
   func removeQueuedOperation(_ id: UUID) {
@@ -106,6 +112,21 @@ final class ArchiveBrowserModel: ObservableObject {
   }
   @Published private var parentLocations: [ParentLocation] = []
   @Published private(set) var session: ArchiveSession?
+  /// Строки таблицы. Номер растёт с каждой заменой: таблица узнаёт о ней без сравнения деревьев.
+  struct VisibleContents {
+    let roots: [ArchiveNode]
+    let filter: ArchiveListFilter
+    let revision: Int
+  }
+  @Published private(set) var visibleContents = VisibleContents(
+    roots: [], filter: ArchiveListFilter(query: "", hidesSystemFiles: false), revision: 0)
+  /// Настройка «Скрывать служебные файлы систем».
+  var hidesSystemFiles = ArchivePreferences.hidesSystemFiles {
+    didSet { refreshVisibleContents() }
+  }
+  /// Список такого размера отбирается быстрее, чем обновляется экран.
+  private static let immediateSearchLimit = 5_000
+  private var searchTask: Task<Void, Never>?
   @Published private(set) var itemDetailsByPath: [String: ArchiveItemDetails] = [:]
   @Published private(set) var areFolderDetailsLoading = false
   private(set) var itemDetailsRevision = 0
@@ -116,11 +137,11 @@ final class ArchiveBrowserModel: ObservableObject {
   @Published private(set) var isMaterializing = false
   @Published private(set) var previewURL: URL?
   @Published private(set) var errorMessage: String?
-  @Published private(set) var operationProgress: ArchiveProgress?
+  let progress = OperationProgressState()
   @Published private(set) var operationMessage: String?
   @Published private(set) var activeEdits: [ArchiveEdit] = []
   @Published var selectedPaths: Set<String> = [] { didSet { selectionChanged() } }
-  @Published var searchText = ""
+  @Published var searchText = "" { didSet { refreshVisibleContents() } }
   @Published var password = ""
   @Published var isPasswordPromptPresented = false
   @Published private(set) var showsPreview = true
@@ -157,10 +178,12 @@ final class ArchiveBrowserModel: ObservableObject {
   private var acceptsQueuedOperations = false
   private var actionTask: Task<Void, Never>?
   private var previewTask: Task<Void, Never>?
-  private var retiredPreviewTasks: [Task<Void, Never>] = []
+  /// Отменённые подготовки, которые ещё не освободили временные файлы.
+  private var retiredPreviewTasks: [Int: Task<Void, Never>] = [:]
   private var closingTask: Task<Bool, Never>?
   private var previewGeneration = 0
-  private var folderDetailsGeneration = 0
+  private var lastPreviewRequest: ContinuousClock.Instant?
+  private var sessionGeneration = 0
   private var folderCalculation: Task<[String: ArchiveItemDetails], Error>?
   private var folderPublication: Task<Void, Never>?
   private var failedOperation: Operation?
@@ -257,7 +280,7 @@ final class ArchiveBrowserModel: ObservableObject {
   }
 
   var selectedPath: String? { selectedPaths.count == 1 ? selectedPaths.first : nil }
-  var selectedEntry: ArchiveEntry? { session?.entries.first { $0.path == selectedPath } }
+  var selectedEntry: ArchiveEntry? { selectedPath.flatMap { session?.entry(at: $0) } }
   var selectedItemDetails: ArchiveItemDetails? {
     guard let selectedPath else { return nil }
     if let details = itemDetailsByPath[selectedPath] { return details }
@@ -304,17 +327,39 @@ final class ArchiveBrowserModel: ObservableObject {
   var canOpenSelection: Bool {
     canAct && selectedEntry.map { !$0.isDirectory && !$0.isSymbolicLink } == true
   }
-  /// Служебные файлы систем (__MACOSX, .DS_Store и т. п.) скрываются только в списке, не в архиве.
-  func visibleRoots(hidingSystemFiles hides: Bool) -> [ArchiveNode] {
-    guard let session else { return [] }
-    let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !query.isEmpty else { return hides ? SystemFiles.filter(session.roots) : session.roots }
-    return session.entries.filter {
-      $0.path.localizedCaseInsensitiveContains(query)
-        && !(hides && SystemFiles.isSystemPath($0.path))
-    }.map {
-      ArchiveNode(path: $0.path, name: $0.path, entry: $0, children: nil)
+  private var listFilter: ArchiveListFilter {
+    ArchiveListFilter(query: searchText, hidesSystemFiles: hidesSystemFiles)
+  }
+
+  /// Отбирает строки заново после смены запроса или настройки. В большом архиве это происходит
+  /// вне главного потока, а таблица до конца поиска показывает прежние строки.
+  private func refreshVisibleContents() {
+    let filter = listFilter
+    searchTask?.cancel()
+    searchTask = nil
+    guard let session, filter != visibleContents.filter else { return }
+    guard session.entries.count > Self.immediateSearchLimit else {
+      show((try? filter.nodes(of: session)) ?? [], matching: filter)
+      return
     }
+    let generation = sessionGeneration
+    searchTask = Task.detached(priority: .userInitiated) { [weak self] in
+      guard let roots = try? filter.nodes(of: session) else { return }
+      await self?.finishSearch(roots, matching: filter, generation: generation)
+    }
+  }
+
+  private func finishSearch(
+    _ roots: [ArchiveNode], matching filter: ArchiveListFilter, generation: Int
+  ) {
+    guard generation == sessionGeneration, filter == listFilter else { return }
+    searchTask = nil
+    show(roots, matching: filter)
+  }
+
+  private func show(_ roots: [ArchiveNode], matching filter: ArchiveListFilter) {
+    visibleContents = VisibleContents(
+      roots: roots, filter: filter, revision: visibleContents.revision + 1)
   }
 
   /// Удерживает панель до ответа и откладывает входящие запросы на время выбора.
@@ -630,7 +675,7 @@ final class ArchiveBrowserModel: ObservableObject {
         OperationFeedback.shared.finish(
           id, outcome: errorMessage.map { .failure($0) } ?? .success)
       }
-      operationProgress = nil
+      progress.current = nil
       promiseTail = nil
       drainIncomingRequests()
       if wasExporting { selectionChanged() }
@@ -702,8 +747,7 @@ final class ArchiveBrowserModel: ObservableObject {
       failedOperation = nil
       return
     }
-    enqueue(
-      .delete(paths), title: L10n.tr("Удалить выбранное…") + " " + paths.joined(separator: ", "))
+    enqueue(.delete(paths), title: L10n.tr("Удалить выбранное…") + " " + Self.summary(of: paths))
   }
 
   /// Открывает только один обычный файл; временная копия живёт до закрытия сеанса.
@@ -824,10 +868,12 @@ final class ArchiveBrowserModel: ObservableObject {
 
   /// Меняет поколение до отмены задачи, чтобы запоздалый результат не заменил предпросмотр.
   func cancelPreview(preservingContent: Bool = false) {
-    previewGeneration += 1
-    previewTask?.cancel()
-    if let previewTask { retiredPreviewTasks.append(previewTask) }
+    if let previewTask {
+      previewTask.cancel()
+      retiredPreviewTasks[previewGeneration] = previewTask
+    }
     previewTask = nil
+    previewGeneration += 1
     // Готовый файл остаётся видимым до конца анимации; смена выделения очищает его.
     if !preservingContent { previewURL = nil }
     isMaterializing = false
@@ -916,7 +962,7 @@ final class ArchiveBrowserModel: ObservableObject {
 
   /// Обновляет наблюдаемое состояние только на главном акторе.
   private func receiveProgress(_ value: ArchiveProgress) {
-    operationProgress = value
+    progress.current = value
     if presenter.isShown { syncPresenter() }
     let feedback = OperationFeedback.shared
     if operationFeedbackID == nil, exportFeedbackID == nil, isExporting {
@@ -955,7 +1001,7 @@ final class ArchiveBrowserModel: ObservableObject {
     guard !isBusy, !isClosing else { return }
     acceptsQueuedOperations = acceptingQueuedOperations
     isBusy = true
-    operationProgress = nil
+    progress.current = nil
     lastResultURL = nil
     if let feedback, let kind = feedback.feedbackKind {
       operationFeedbackID = OperationFeedback.shared.begin(
@@ -972,7 +1018,7 @@ final class ArchiveBrowserModel: ObservableObject {
         OperationFeedback.shared.finish(id, outcome: self.feedbackOutcome)
       }
       self?.finishOutsideOperation()
-      self?.operationProgress = nil
+      self?.progress.current = nil
       self?.isBusy = false
       self?.acceptsQueuedOperations = false
       self?.actionTask = nil
@@ -1014,10 +1060,10 @@ final class ArchiveBrowserModel: ObservableObject {
       return
     }
     let stage = OperationPresenter.stage(
-      kind: outsideOperation.kind, progress: operationProgress, isPaused: isOperationPaused)
+      kind: outsideOperation.kind, progress: progress.current, isPaused: isOperationPaused)
     presenter.update(
       stage: stage.title, fraction: stage.fraction,
-      remaining: operationProgress?.remainingSeconds, progress: operationProgress,
+      remaining: progress.current?.remainingSeconds, progress: progress.current,
       isPaused: isOperationPaused)
     presenter.show(title: outsideOperation.title)
   }
@@ -1279,11 +1325,11 @@ final class ArchiveBrowserModel: ObservableObject {
       failedOperation = nil
     } catch is CancellationError {
       if case .nested(_, let parentPassword) = operation { password = parentPassword }
-      operationProgress = nil
+      progress.current = nil
       operationMessage = nil
       loadState = session == nil ? .idle : .loaded
     } catch ArchiveError.passwordRequired {
-      operationProgress = nil
+      progress.current = nil
       failedOperation = retryOperation
       operationMessage = nil
       errorMessage = ArchiveError.passwordRequired.localizedDescription
@@ -1291,7 +1337,7 @@ final class ArchiveBrowserModel: ObservableObject {
       if session == nil { loadState = .failed }
     } catch {
       if case .nested(_, let parentPassword) = operation { password = parentPassword }
-      operationProgress = nil
+      progress.current = nil
       failedOperation = retryOperation
       operationMessage = nil
       errorMessage = error.localizedDescription
@@ -1334,25 +1380,29 @@ final class ArchiveBrowserModel: ObservableObject {
     await replaceSession(refreshed)
     let available = (try? await service.canUndo(refreshed)) ?? false
     if session?.id == refreshed.id { hasUndo = available }
-    let validPaths = Set(refreshed.entries.map(\.path)).union(allPaths(refreshed.roots))
-    selectedPaths.formIntersection(validPaths)
-    selectionChanged()
+    let remaining = refreshed.existing(selectedPaths)
+    if remaining == selectedPaths { selectionChanged() } else { selectedPaths = remaining }
   }
 
   /// Отмена завершается до замены снимка; поколение защищает также обновления с тем же UUID.
   private func replaceSession(_ refreshed: ArchiveSession?) async {
-    folderDetailsGeneration &+= 1
-    let generation = folderDetailsGeneration
+    sessionGeneration &+= 1
+    let generation = sessionGeneration
     let previousCalculation = folderCalculation
     let previousPublication = folderPublication
     previousCalculation?.cancel()
     previousPublication?.cancel()
     _ = try? await previousCalculation?.value
     await previousPublication?.value
-    guard folderDetailsGeneration == generation else { return }
+    let filter = listFilter
+    let roots = await Self.nodes(of: refreshed, matching: filter)
+    guard sessionGeneration == generation else { return }
     folderCalculation = nil
     folderPublication = nil
     session = refreshed
+    show(roots, matching: filter)
+    // Пока отбирались строки большого архива, пользователь мог изменить запрос.
+    refreshVisibleContents()
     if refreshed == nil { hasUndo = false }
     itemDetailsByPath = [:]
     itemDetailsRevision &+= 1
@@ -1364,7 +1414,7 @@ final class ArchiveBrowserModel: ObservableObject {
     folderCalculation = calculation
     folderPublication = Task { [weak self] in
       let results = try? await calculation.value
-      guard !Task.isCancelled, let self, self.folderDetailsGeneration == generation else { return }
+      guard !Task.isCancelled, let self, self.sessionGeneration == generation else { return }
       if let results { self.itemDetailsByPath = results }
       self.itemDetailsRevision &+= 1
       self.areFolderDetailsLoading = false
@@ -1373,17 +1423,23 @@ final class ArchiveBrowserModel: ObservableObject {
     }
   }
 
-  deinit {
-    folderCalculation?.cancel()
-    folderPublication?.cancel()
+  /// Готовит строки до показа нового списка, чтобы архив и таблица сменились одновременно.
+  private static func nodes(of session: ArchiveSession?, matching filter: ArchiveListFilter) async
+    -> [ArchiveNode]
+  {
+    guard let session else { return [] }
+    guard session.entries.count > immediateSearchLimit else {
+      return (try? filter.nodes(of: session)) ?? []
+    }
+    return await Task.detached(priority: .userInitiated) {
+      (try? filter.nodes(of: session)) ?? []
+    }.value
   }
 
-  /// Включает виртуальные папки, которых может не быть в списке записей архива.
-  private func allPaths(_ nodes: [ArchiveNode]) -> Set<String> {
-    nodes.reduce(into: Set<String>()) { result, node in
-      result.insert(node.path)
-      result.formUnion(allPaths(node.children ?? []))
-    }
+  deinit {
+    searchTask?.cancel()
+    folderCalculation?.cancel()
+    folderPublication?.cancel()
   }
 
   /// Отменяет прежний предпросмотр до проверки нового выделения.
@@ -1409,9 +1465,18 @@ final class ArchiveBrowserModel: ObservableObject {
     let generation = previewGeneration
     let suppliedPassword = password
     isMaterializing = true
+    let now = ContinuousClock.now
+    // Одиночный выбор показывается сразу. При перелистывании стрелкой файл извлекается, только
+    // когда выделение на нём остановилось: иначе на каждую строку запускался бы движок.
+    let isBrowsing = lastPreviewRequest.map { now - $0 < .milliseconds(300) } == true
+    lastPreviewRequest = now
     previewTask = Task { [weak self, service] in
-      defer { self?.drainIncomingRequests() }
+      defer {
+        self?.previewFinished(generation)
+        self?.drainIncomingRequests()
+      }
       do {
+        if isBrowsing { try await Task.sleep(for: .milliseconds(150)) }
         let url = try await service.materialize(entry, in: current, password: suppliedPassword)
         try Task.checkCancellation()
         guard let self, generation == self.previewGeneration, self.session?.id == current.id else {
@@ -1431,12 +1496,15 @@ final class ArchiveBrowserModel: ObservableObject {
     }
   }
 
+  private func previewFinished(_ generation: Int) {
+    if generation == previewGeneration { previewTask = nil }
+    retiredPreviewTasks[generation] = nil
+  }
+
   /// Дожидается отменённых материализаций до изменения или удаления временных файлов.
   private func settlePreviews() async {
     cancelPreview()
-    let tasks = retiredPreviewTasks
-    retiredPreviewTasks.removeAll()
-    for task in tasks { await task.value }
+    for task in Array(retiredPreviewTasks.values) { await task.value }
   }
 
   /// Сохраняет ошибку запуска внешнего приложения в состоянии интерфейса.

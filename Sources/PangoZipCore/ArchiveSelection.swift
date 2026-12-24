@@ -6,17 +6,22 @@ public enum ArchiveSelection {
     guard !paths.isEmpty else { throw ArchiveError.invalidOperation }
     let unique = Set(paths)
     for path in unique { try ArchiveListing.validatePath(path) }
-    var missing = unique.subtracting(entries.lazy.map(\.path))
-    if !missing.isEmpty {
-      // Папка может не иметь своей записи: тогда она существует только в путях вложенных файлов.
-      for entry in entries {
-        for folder in entry.path.enclosingFolders { missing.remove(String(folder)) }
-        if missing.isEmpty { break }
-      }
-    }
+    let missing = missingFolders(among: unique.subtracting(entries.lazy.map(\.path)), in: entries)
     guard missing.isEmpty else { throw ArchiveError.invalidOperation }
     let selection = PathSubtrees(unique)
     return unique.filter { !selection.containsFolder(of: $0) }.sorted()
+  }
+
+  /// Папка может не иметь своей записи: тогда она существует только в путях вложенных файлов.
+  /// Возвращает пути, которых нет и там.
+  static func missingFolders(among paths: Set<String>, in entries: [ArchiveEntry]) -> Set<String> {
+    var missing = paths
+    guard !missing.isEmpty else { return missing }
+    for entry in entries {
+      for folder in entry.path.enclosingFolders { missing.remove(String(folder)) }
+      if missing.isEmpty { break }
+    }
+    return missing
   }
 
   /// Возвращает запись и её потомков, включая содержимое синтетической папки.

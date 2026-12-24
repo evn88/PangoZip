@@ -40,6 +40,7 @@ struct ArchiveBrowserView: View {
     }
     .onExitCommand { model.cancelCurrentOperation() }
     .onChange(of: model.searchFocusToken) { _, _ in searchFocused = true }
+    .onChange(of: hidesSystemFiles, initial: true) { model.hidesSystemFiles = hidesSystemFiles }
     .sheet(isPresented: $model.isPasswordPromptPresented) { passwordSheet }
     .sheet(item: $model.checksums) { ChecksumsView(model: $0) }
     .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted, perform: handleDrop)
@@ -263,12 +264,6 @@ struct ArchiveBrowserView: View {
     .help(L10n.tr("Ещё действия"))
   }
 
-  /// Доля выполнения известна только после подготовки; до неё показывается индикатор ожидания.
-  private var operationFraction: Double? {
-    guard let progress = model.operationProgress, progress.phase != .preparing else { return nil }
-    return progress.fraction
-  }
-
   @ToolbarContentBuilder
   private var queueToolbar: some ToolbarContent {
     // Кнопка очереди появляется только при работе или ожидающих операциях.
@@ -286,13 +281,7 @@ struct ArchiveBrowserView: View {
       } label: {
         HStack(spacing: 6) {
           if model.isBusy || model.isExporting {
-            if let fraction = operationFraction {
-              OperationProgressRing(fraction: fraction)
-              Text("\(Int((fraction * 100).rounded(.down)))%").monospacedDigit()
-                .foregroundStyle(.white)
-            } else {
-              ProgressView().controlSize(.small)
-            }
+            OperationProgressBadge(progress: model.progress)
           } else {
             Image(systemName: model.isQueuePaused ? "pause.circle" : "list.bullet.rectangle")
           }
@@ -337,12 +326,13 @@ struct ArchiveBrowserView: View {
     if model.session != nil {
       ArchiveOutlineView(model: model)
         .overlay {
-          if model.visibleRoots(hidingSystemFiles: hidesSystemFiles).isEmpty {
+          if model.visibleContents.roots.isEmpty {
+            let isSearching = !model.visibleContents.filter.query.isEmpty
             ContentUnavailableView(
-              model.searchText.isEmpty ? L10n.tr("Архив пуст") : L10n.tr("Ничего не найдено"),
-              systemImage: model.searchText.isEmpty ? "archivebox" : "magnifyingglass",
+              isSearching ? L10n.tr("Ничего не найдено") : L10n.tr("Архив пуст"),
+              systemImage: isSearching ? "magnifyingglass" : "archivebox",
               description: Text(
-                model.searchText.isEmpty
+                !isSearching
                   ? L10n.tr("В этом архиве пока нет файлов.")
                   : L10n.tr("Попробуйте другое имя или путь в архиве.")
               )
@@ -463,6 +453,7 @@ struct ArchiveBrowserView: View {
             Text(L10n.tr("Подготавливаем предпросмотр…")).font(.callout).foregroundStyle(.secondary)
             Button(L10n.tr("Отмена")) { model.cancelPreview() }
           }
+          .modifier(DelayedAppearance())
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
           ContentUnavailableView(L10n.tr("Предпросмотр недоступен"), systemImage: "doc")
@@ -496,28 +487,6 @@ struct ArchiveBrowserView: View {
     return [session.url.lastPathComponent] + components
   }
 
-  /// Скорость и оценка оставшегося времени: долгую операцию видно без открытия очереди.
-  @ViewBuilder
-  private var operationTiming: some View {
-    if let progress = model.operationProgress,
-      [.compressing, .verifying, .extracting].contains(progress.phase)
-    {
-      if let speed = progress.bytesPerSecond {
-        Text(ProgressFormatting.speed(speed)).monospacedDigit().lineLimit(1)
-          .foregroundStyle(.secondary).help(L10n.tr("Средняя скорость"))
-      }
-      if progress.remainingSeconds != nil {
-        Label(
-          ProgressFormatting.eta(progress.remainingSeconds, phase: progress.phase),
-          systemImage: "hourglass"
-        )
-        .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
-        .help(L10n.tr("Осталось на этапе"))
-      }
-      if progress.isYielding { YieldingBadge() }
-    }
-  }
-
   /// Процент показывает кнопка очереди; здесь путь, счётчики, сообщения и время операции.
   private var statusBar: some View {
     HStack(spacing: 12) {
@@ -527,7 +496,7 @@ struct ArchiveBrowserView: View {
       } else if model.isBusy || model.isExporting {
         Text(model.operationMessage ?? L10n.tr("Выполняем операцию…"))
           .lineLimit(1).truncationMode(.middle)
-        operationTiming
+        OperationTimingView(progress: model.progress)
       } else if let message = model.errorMessage {
         Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
         Text(message).textSelection(.enabled).lineLimit(3).help(message)
@@ -596,5 +565,17 @@ struct ArchiveBrowserView: View {
     guard model.canAct, model.session == nil, !providers.isEmpty else { return false }
     DroppedFilesCollector.collect(providers) { model.receiveDroppedFiles($0) }
     return true
+  }
+}
+
+/// Показывает индикатор с задержкой: подготовка маленького файла не должна мелькать на экране.
+private struct DelayedAppearance: ViewModifier {
+  @State private var isVisible = false
+
+  func body(content: Content) -> some View {
+    content.opacity(isVisible ? 1 : 0).task {
+      try? await Task.sleep(for: .milliseconds(200))
+      if !Task.isCancelled { isVisible = true }
+    }
   }
 }
