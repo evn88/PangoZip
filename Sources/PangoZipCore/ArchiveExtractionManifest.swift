@@ -4,7 +4,7 @@ import Foundation
 /// Сопоставляет вывод движка с заранее проверенными записями и их синтетическими папками.
 struct ArchiveExtractionManifest: Sendable {
   let paths: [String: ArchiveEntry]
-  /// Сколько система может дописать в «._Имя» сверх данных из архива.
+  /// Сколько система может дописать в «._Имя» и «.DS_Store» сверх данных из архива.
   private static let attributesReserve: UInt64 = 1024 * 1024
 
   /// Отклоняет ссылки, неоднозначные имена и превышение общего лимита до запуска движка.
@@ -53,7 +53,8 @@ struct ArchiveExtractionManifest: Sendable {
   }
 
   /// lstat и ручной обход не следуют ссылкам; незаявленные файлы нельзя опубликовать.
-  /// Возвращает фактически извлечённые пути.
+  /// Возвращает фактически извлечённые пути. С `complete` удаляет «.DS_Store», который положил
+  /// Finder: в архиве его не было, и к пользователю он попасть не должен.
   @discardableResult
   func validate(_ directory: URL, complete: Bool) throws -> Set<String> {
     var seen: Set<String> = []
@@ -62,19 +63,30 @@ struct ArchiveExtractionManifest: Sendable {
       for name in try DirectoryNames.list(parent) {
         let path = prefix + name
         let child = parent + "/" + name
-        var status = stat()
-        guard lstat(child, &status) == 0 else { throw CocoaError(.fileReadUnknown) }
-        let type = status.st_mode & S_IFMT
         // «._Имя» рядом с заявленным «Имя» хранит его атрибуты. На томах без расширенных
         // атрибутов такой файл создаёт и дополняет сама система, поэтому со списком сверяется
         // только его тип, а размер ограничен с запасом на атрибуты.
-        if let owner = DirectoryNames.appleDoubleOwner(of: name), paths[prefix + owner] != nil {
+        let isCompanion =
+          DirectoryNames.appleDoubleOwner(of: name).map { paths[prefix + $0] != nil } ?? false
+        let isFinderMetadata = DirectoryNames.isFinderMetadata(name)
+        let isLeftByFinder = isFinderMetadata && !isCompanion && paths[path] == nil
+        var status = stat()
+        guard lstat(child, &status) == 0 else {
+          // Finder мог убрать свой файл между чтением папки и этой проверкой.
+          if isLeftByFinder, errno == ENOENT { continue }
+          throw CocoaError(.fileReadUnknown)
+        }
+        let type = status.st_mode & S_IFMT
+        if isLeftByFinder || isCompanion {
           guard type == S_IFREG, status.st_nlink == 1 else {
             throw ArchiveError.unsupportedExtraction
           }
           let declared = paths[path]?.size ?? 0
           guard UInt64(max(0, status.st_size)) <= declared.addingClamped(Self.attributesReserve)
           else { throw ArchiveError.outputLimit }
+          if complete, isLeftByFinder, unlink(child) != 0, errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+          }
           continue
         }
         guard let entry = paths[path] else { throw ArchiveError.extractionMismatch }
@@ -89,10 +101,13 @@ struct ArchiveExtractionManifest: Sendable {
           throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         if !entry.isDirectory {
-          guard status.st_size >= 0, UInt64(status.st_size) <= entry.size else {
+          // «.DS_Store» из архива Finder мог уже переписать под себя.
+          let limit =
+            isFinderMetadata ? entry.size.addingClamped(Self.attributesReserve) : entry.size
+          guard status.st_size >= 0, UInt64(status.st_size) <= limit else {
             throw ArchiveError.outputLimit
           }
-          if complete, UInt64(status.st_size) != entry.size {
+          if complete, !isFinderMetadata, UInt64(status.st_size) != entry.size {
             throw ArchiveError.extractionMismatch
           }
         }

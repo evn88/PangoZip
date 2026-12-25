@@ -37,9 +37,7 @@ final class TemporaryWorkspace {
     if base.lastPathComponent == Self.baseName {
       let legacy = base.deletingLastPathComponent().appendingPathComponent(Self.legacyBaseName)
       Self.recoverWorkspaces(in: legacy)
-      if (try? manager.contentsOfDirectory(atPath: legacy.path).isEmpty) == true {
-        try? manager.removeItem(at: legacy)
-      }
+      Self.removeEmptyDirectory(legacy)
     }
     try manager.createDirectory(
       at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -65,7 +63,7 @@ final class TemporaryWorkspace {
         candidate.appendingPathComponent("owner.lock").path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
       guard fd >= 0 else { continue }
       if flock(fd, LOCK_EX | LOCK_NB) == 0, recoverTransactions(in: candidate) {
-        try? manager.removeItem(at: candidate)
+        try? removeTree(candidate)
       }
       Darwin.close(fd)
     }
@@ -88,14 +86,38 @@ final class TemporaryWorkspace {
 
   /// Извлечённые папки могут быть без права записи, а копии заблокированных в Finder архивов
   /// наследуют флаг uchg через copyfile; без снятия прав и флагов их нельзя удалить.
+  /// Кроме того, Finder может положить «.DS_Store» в папку прямо во время её удаления: такая
+  /// помеха мгновенная, и хватает нескольких попыток.
   static func removeTree(_ url: URL) throws {
     let manager = FileManager.default
     if (try? manager.removeItem(at: url)) != nil { return }
-    unlock(url)
-    let enumerator = manager.enumerator(at: url, includingPropertiesForKeys: nil)
-    // Обход идёт сверху вниз: права родителя исправляются до входа в него.
-    while let item = enumerator?.nextObject() as? URL { unlock(item) }
-    try manager.removeItem(at: url)
+    let attempts = 5
+    for attempt in 1...attempts {
+      var info = stat()
+      if lstat(url.path, &info) != 0, errno == ENOENT { return }
+      unlock(url)
+      let enumerator = manager.enumerator(at: url, includingPropertiesForKeys: nil)
+      // Обход идёт сверху вниз: права родителя исправляются до входа в него.
+      while let item = enumerator?.nextObject() as? URL { unlock(item) }
+      do {
+        try manager.removeItem(at: url)
+        return
+      } catch {
+        if attempt == attempts { throw error }
+        usleep(UInt32(attempt) * 20_000)
+      }
+    }
+  }
+
+  /// Удаляет папку, в которой ничего нет, кроме файлов, оставленных Finder. rmdir не тронет её,
+  /// если за это время в ней появилось что-то ещё.
+  private static func removeEmptyDirectory(_ url: URL) {
+    if rmdir(url.path) == 0 || errno != ENOTEMPTY { return }
+    guard let names = try? DirectoryNames.list(url.path),
+      names.allSatisfy(DirectoryNames.isFinderMetadata)
+    else { return }
+    for name in names { unlink(url.path + "/" + name) }
+    rmdir(url.path)
   }
 
   /// Снимает пользовательские флаги неизменяемости и открывает папку для записи, не следуя ссылкам.
@@ -228,14 +250,14 @@ final class TemporaryWorkspace {
       if let fd = transactionLocks.removeValue(forKey: directory.path) { Darwin.close(fd) }
     }
     if FileManager.default.fileExists(atPath: directory.path) { try Self.removeTree(directory) }
-    if let container { rmdir(container.path) }
+    if let container { Self.removeEmptyDirectory(container) }
     if FileManager.default.fileExists(atPath: journal.path) {
       try FileManager.default.removeItem(at: journal)
     }
   }
 
   /// Системная папка из журнала принимается, только если она непосредственный родитель транзакции.
-  /// rmdir удаляет её лишь пустой, поэтому чужие данные в ней не пострадают.
+  /// Удаляется она лишь пустой, поэтому чужие данные в ней не пострадают.
   private static func container(of directory: URL, journal: URL) -> URL? {
     guard let data = try? Data(contentsOf: journal),
       let record = try? JSONDecoder().decode([String: String].self, from: data),
@@ -269,22 +291,22 @@ final class TemporaryWorkspace {
         guard attributes[.type] as? FileAttributeType == .typeDirectory else { continue }
         do { try removeTree(directory) } catch { success = false }
       }
-      if let container = container(of: directory, journal: journal) { rmdir(container.path) }
+      if let container = container(of: directory, journal: journal) {
+        removeEmptyDirectory(container)
+      }
     }
     return success
   }
 
   /// Очищает известные транзакции и освобождает блокировку; вызывающий отвечает за текущие операции.
   func cleanup() {
-    if Self.recoverTransactions(in: root) { try? FileManager.default.removeItem(at: root) }
+    if Self.recoverTransactions(in: root) { try? Self.removeTree(root) }
     for fd in transactionLocks.values { Darwin.close(fd) }
     transactionLocks.removeAll()
     if lockFD >= 0 {
       Darwin.close(lockFD)
       lockFD = -1
     }
-    if (try? FileManager.default.contentsOfDirectory(atPath: base.path).isEmpty) == true {
-      try? FileManager.default.removeItem(at: base)
-    }
+    Self.removeEmptyDirectory(base)
   }
 }

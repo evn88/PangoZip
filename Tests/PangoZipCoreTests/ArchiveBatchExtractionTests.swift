@@ -429,6 +429,71 @@ final class ArchiveBatchExtractionTests: XCTestCase, @unchecked Sendable {
     }
   }
 
+  /// Finder кладёт «.DS_Store» и во временные папки: такой файл не мешает проверке и убирается
+  /// перед публикацией, а «.DS_Store» из самого архива остаётся, даже если Finder его переписал.
+  func testManifestToleratesFinderMetadata() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let folder = root.appendingPathComponent("docs")
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data("1".utf8).write(to: folder.appendingPathComponent("file"))
+    let left = root.appendingPathComponent(".DS_Store")
+    let archived = folder.appendingPathComponent(".DS_Store")
+    try Data("finder".utf8).write(to: left)
+    try Data("rewritten by finder".utf8).write(to: archived)
+    let manifest = try ArchiveExtractionManifest(
+      entries: [
+        ArchiveEntry(path: "docs/file", size: 1), ArchiveEntry(path: "docs/.DS_Store", size: 2),
+      ], maximumBytes: 10)
+    let expected: Set<String> = ["docs", "docs/file", "docs/.DS_Store"]
+    XCTAssertEqual(try manifest.validate(root, complete: false), expected)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: left.path))
+    XCTAssertEqual(try manifest.validate(root, complete: true), expected)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: left.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: archived.path))
+    try FileManager.default.createSymbolicLink(
+      atPath: left.path, withDestinationPath: "/etc/hosts")
+    XCTAssertThrowsError(try manifest.validate(root, complete: true)) {
+      XCTAssertEqual($0 as? ArchiveError, .unsupportedExtraction)
+    }
+  }
+
+  /// Распаковка завершается, даже если Finder заглянул во временную папку, и чужой файл не
+  /// считается вторым объектом в корне архива.
+  func testExtractionIgnoresFinderMetadataInTemporaryFolder() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let input = root.appendingPathComponent("docs")
+    try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try Data("text".utf8).write(to: input.appendingPathComponent("file.txt"))
+    try run(engine, arguments: ["a", "sample.zip", "docs"], in: root)
+    // Движок, после которого в корне и в папке остаётся по «.DS_Store».
+    let script = root.appendingPathComponent("engine")
+    try Data(
+      """
+      #!/bin/sh
+      '\(engine.path)' "$@" || exit $?
+      for argument in "$@"; do
+        case "$argument" in
+          -o*) for folder in "${argument#-o}" "${argument#-o}/docs"; do
+            printf finder > "$folder/.DS_Store"
+          done ;;
+        esac
+      done
+      """.utf8
+    ).write(to: script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    let service = ArchiveService(executableURL: script)
+    let output = root.appendingPathComponent("output")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+    let result = try await service.extractArchive(
+      root.appendingPathComponent("sample.zip"), directory: output, smartExtraction: true)
+    XCTAssertEqual(result.lastPathComponent, "docs")
+    XCTAssertEqual(try DirectoryNames.list(output.path), ["docs"])
+    XCTAssertEqual(try DirectoryNames.list(result.path), ["file.txt"])
+    await service.cleanup()
+  }
+
   /// Создаёт solid-архив с маленькими файлами, пустым каталогом и буквальным wildcard.
   private func fixture() throws -> URL {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -66,9 +66,10 @@ extension ArchiveService {
     await reporter.reportFinalizing(0.99, of: workload)
     _ = try await checkedState(session)
     try Task.checkCancellation()
-    let children = try DirectoryNames.listWithoutCompanions(output.path).map {
-      output.appendingPathComponent($0)
-    }
+    // Finder мог положить свой «.DS_Store» и после сверки со списком.
+    let children = try DirectoryNames.listWithoutCompanions(output.path).filter { name in
+      !DirectoryNames.isFinderMetadata(name) || descriptor.entries.contains { $0.path == name }
+    }.map { output.appendingPathComponent($0) }
     if createsSubfolder {
       let result: URL
       if smartExtraction, children.count == 1, let only = children.first {

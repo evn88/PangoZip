@@ -27,6 +27,12 @@ enum DirectoryNames {
     name.hasPrefix("._") && name.utf8.count > 2 ? String(name.dropFirst(2)) : nil
   }
 
+  /// «.DS_Store» и его AppleDouble. Finder сам кладёт их в папки, которые просматривает,
+  /// и временные папки программы он просматривает тоже.
+  static func isFinderMetadata(_ name: String) -> Bool {
+    name == ".DS_Store" || name == "._.DS_Store"
+  }
+
   /// Объекты без AppleDouble-спутников. На томах без расширенных атрибутов (exFAT, SMB) система
   /// сама создаёт «._Имя» рядом с «Имя», сама же переносит и удаляет его вместе с файлом.
   static func listWithoutCompanions(_ path: String) throws -> [String] {

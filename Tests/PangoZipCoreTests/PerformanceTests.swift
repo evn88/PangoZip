@@ -48,7 +48,7 @@ final class PerformanceTests: XCTestCase, @unchecked Sendable {
   /// Большие файлы: полное извлечение, выгрузка одного файла и добавление в готовый архив.
   func testLargeArchiveOperations() async throws {
     let root = try makeDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
+    defer { try? TemporaryWorkspace.removeTree(root) }
     let megabytes =
       ProcessInfo.processInfo.environment["PANGOZIP_BENCHMARK_MB"].flatMap(Int.init) ?? 1024
     let input = root.appendingPathComponent("Input")
@@ -63,23 +63,23 @@ final class PerformanceTests: XCTestCase, @unchecked Sendable {
       let service = ArchiveService(executableURL: engine)
       let name = "\(format) \(megabytes) MB"
       let output = try await report("extract \(name)") { try await service.extractArchive(archive) }
-      try FileManager.default.removeItem(at: output)
+      try TemporaryWorkspace.removeTree(output)
       let session = try await service.open(archive)
       let small = try await report("export small file \(name)") {
         try await service.exportItem(
           "Input/small.txt", from: session, to: root.appendingPathComponent("small-out.txt"))
       }
-      try FileManager.default.removeItem(at: small)
+      try TemporaryWorkspace.removeTree(small)
       _ = try await report("add small file \(name)") { try await service.add([added], to: session) }
       await service.cleanup()
-      try FileManager.default.removeItem(at: archive)
+      try TemporaryWorkspace.removeTree(archive)
     }
   }
 
   /// Много мелких файлов: извлечение, выгрузка большой выборки и контрольные суммы папки.
   func testManySmallFiles() async throws {
     let root = try makeDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
+    defer { try? TemporaryWorkspace.removeTree(root) }
     let input = root.appendingPathComponent("Input")
     for folder in 0..<100 {
       let directory = input.appendingPathComponent("folder-\(folder)")
@@ -93,7 +93,7 @@ final class PerformanceTests: XCTestCase, @unchecked Sendable {
     try run(["a", archive.path, "Input"], in: root)
     let service = ArchiveService(executableURL: engine)
     let output = try await report("extract 20k files") { try await service.extractArchive(archive) }
-    try FileManager.default.removeItem(at: output)
+    try TemporaryWorkspace.removeTree(output)
     let session = try await report("open 20k files") { try await service.open(archive) }
     let selection = session.entries.filter { !$0.isDirectory }.map(\.path)
     let destination = root.appendingPathComponent("selection")
@@ -112,7 +112,7 @@ final class PerformanceTests: XCTestCase, @unchecked Sendable {
   /// Десятки тысяч файлов в одной папке: движок ищет имя каждой записи среди переданных ему.
   func testFlatFolder() async throws {
     let root = try makeDirectory()
-    defer { try? FileManager.default.removeItem(at: root) }
+    defer { try? TemporaryWorkspace.removeTree(root) }
     let input = root.appendingPathComponent("Input")
     try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
     for file in 0..<40_000 {

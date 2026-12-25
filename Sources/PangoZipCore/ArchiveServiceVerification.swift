@@ -64,14 +64,15 @@ extension ArchiveService {
       "checksums-" + UUID().uuidString)
     try FileManager.default.createDirectory(
       at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    defer { try? FileManager.default.removeItem(at: directory) }
+    defer { try? TemporaryWorkspace.removeTree(directory) }
     var records: [ChecksumRecord] = []
     var doneBytes: UInt64 = 0
     for batch in Self.checksumBatches(files) {
       let output = directory.appendingPathComponent("batch")
       try FileManager.default.createDirectory(
         at: output, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      defer { try? FileManager.default.removeItem(at: output) }
+      // Папка следующей порции носит то же имя, поэтому эта должна исчезнуть наверняка.
+      defer { try? TemporaryWorkspace.removeTree(output) }
       let batchBytes = batch.reduce(UInt64(0)) { $0 &+ $1.size }
       let batchStart = doneBytes
       let doneFiles = records.count
@@ -110,10 +111,14 @@ extension ArchiveService {
             await report(.verifying, 0.8 + 0.2 * part, completed, entry.path)
           }
         }
+        let file = output.appendingPathComponent(entry.path)
+        // «.DS_Store» список сверяет без размера, а сумма нужна именно от файла из архива.
+        guard try FileFingerprint(file).size == entry.size else {
+          throw ArchiveError.extractionMismatch
+        }
         records.append(
           try await ArchiveChecksums.compute(
-            fileAt: output.appendingPathComponent(entry.path), id: entry.path, name: entry.path,
-            progress: hashProgress))
+            fileAt: file, id: entry.path, name: entry.path, progress: hashProgress))
         doneBytes &+= entry.size
       }
     }

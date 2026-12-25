@@ -192,8 +192,34 @@ final class ReviewRegressionTests: XCTestCase, @unchecked Sendable {
     XCTAssertEqual(stat(transaction.path, &transactionInfo), 0)
     XCTAssertEqual(archiveInfo.st_dev, transactionInfo.st_dev)
     try Data("x".utf8).write(to: transaction.appendingPathComponent("result"))
+    // Finder мог заглянуть и в саму системную папку: его файл не должен оставить её на диске.
+    try Data("finder".utf8).write(to: container.appendingPathComponent(".DS_Store"))
     try workspace.removeTransaction(transaction)
     XCTAssertFalse(FileManager.default.fileExists(atPath: container.path))
+  }
+
+  /// Файл, который Finder кладёт в папку во время её удаления, не оставляет её на диске.
+  func testRemoveTreeSurvivesFilesAddedDuringRemoval() throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let tree = root.appendingPathComponent("busy")
+    try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+    for index in 0..<200 {
+      try Data().write(to: tree.appendingPathComponent("file-\(index)"))
+    }
+    let path = tree.appendingPathComponent(".DS_Store").path
+    let started = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+      let deadline = ProcessInfo.processInfo.systemUptime + 0.04
+      started.signal()
+      while ProcessInfo.processInfo.systemUptime < deadline {
+        let file = open(path, O_CREAT | O_WRONLY, 0o600)
+        if file >= 0 { close(file) }
+      }
+    }
+    started.wait()
+    try TemporaryWorkspace.removeTree(tree)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
   }
 
   /// Копия заблокированного в Finder архива (флаг uchg) не оставляет рабочую папку на диске.
