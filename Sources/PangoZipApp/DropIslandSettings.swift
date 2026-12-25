@@ -1,4 +1,5 @@
 import AppKit
+import PangoZipCore
 
 /// Где появляется остров: под строкой меню, у правого края экрана или рядом с курсором.
 enum DropIslandPlacement: String, CaseIterable, Identifiable {
