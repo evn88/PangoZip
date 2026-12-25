@@ -1,0 +1,34 @@
+{
+  "en": [
+    "Extracting, opening and changing archives is faster, most of all with large archives and with thousands of small files.",
+    "Checksums of many files are calculated much faster.",
+    "The window stays responsive with very large archives: search, scrolling and progress no longer make it stutter.",
+    "After a change, the file list stays where it was instead of jumping to the top.",
+    "The toolbar buttons no longer shift while the progress percentage changes.",
+    "Archives with more than 100,000 files now open, and packing a very large folder no longer ends with an error.",
+    "Fixed unpacking of archives with a folder that has its own Finder icon, and of ZIP archives made by Finder with hidden macOS attribute files.",
+    "Unpacking thousands of files no longer fails at the end because Finder left its own file in the temporary folder.",
+    "Archives larger than 100 GB extract when the disk has room for them.",
+    "File names with emoji made of several characters no longer prevent an archive from opening.",
+    "Watched folders no longer unpack multi-volume, TAR.GZ and TAR.XZ archives that PangoZip has just created there itself.",
+    "Reconnecting an external drive with a watched folder no longer unpacks the archives that were already on it.",
+    "Unpacking a large archive from Quick Look no longer stops after two minutes.",
+    "Testing an archive from the Finder menu now shows its progress."
+  ],
+  "ru": [
+    "Распаковка, открытие и изменение архивов стали быстрее, сильнее всего на больших архивах и на тысячах мелких файлов.",
+    "Контрольные суммы многих файлов считаются намного быстрее.",
+    "Окно не подтормаживает на очень больших архивах: ни при поиске, ни при прокрутке, ни во время операций.",
+    "После изменения архива список файлов остаётся на том же месте, а не прыгает к началу.",
+    "Кнопки панели больше не сдвигаются, когда меняется процент операции.",
+    "Архивы, в которых больше 100 000 файлов, теперь открываются, а сжатие очень большой папки не заканчивается ошибкой.",
+    "Исправлена распаковка архивов, в которых есть папка со своим значком Finder, и ZIP из Finder со скрытыми файлами атрибутов macOS.",
+    "Распаковка тысяч файлов больше не обрывается в самом конце из-за служебного файла, который Finder оставил во временной папке.",
+    "Архивы больше 100 ГБ распаковываются, если на диске хватает места.",
+    "Имена файлов с составными эмодзи больше не мешают открыть архив.",
+    "Наблюдаемые папки больше не распаковывают многотомные архивы, TAR.GZ и TAR.XZ, которые PangoZip сам только что туда сохранил.",
+    "После подключения внешнего диска с наблюдаемой папкой старые архивы на нём не распаковываются заново.",
+    "Распаковка большого архива из Quick Look больше не обрывается через две минуты.",
+    "Проверка архива из меню Finder теперь показывает ход."
+  ]
+}
