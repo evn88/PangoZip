@@ -161,4 +161,104 @@ final class ArchiveListingTests: XCTestCase {
     XCTAssertNil(missing.permissions)
     XCTAssertNil(missing.packedSize)
   }
+
+  /// Строки с CRLF, повторы полей и повреждённые имена разбираются однозначно.
+  func testLineEndingsRepeatedFieldsAndBrokenNames() throws {
+    let entries = try ArchiveListing.parse(
+      "Path = a.txt\r\nSize = 1\r\n\r\nPath = b.txt\r\nSize = 2\r\n\r\nWarnings: 3\r\n")
+    XCTAssertEqual(entries.map(\.path), ["a.txt", "b.txt"])
+    XCTAssertEqual(entries.map(\.size), [1, 2])
+    XCTAssertThrowsError(try ArchiveListing.parse("Path = a\nSize = 1\nSize = 1\n\n"))
+    XCTAssertThrowsError(try ArchiveListing.parse("Path = a\nSize\n\n"))
+    var broken = Data("Path = a".utf8)
+    broken.append(0xFF)
+    broken.append(Data("\nSize = 1\n\n".utf8))
+    XCTAssertThrowsError(try ArchiveContents(listing: broken)) {
+      XCTAssertEqual($0 as? ArchiveError, .malformedListing)
+    }
+  }
+
+  /// Дополнительные поля соседних записей хранятся вместе, только пока действительно совпадают.
+  func testAdditionalMetadataIsNotCarriedOverToTheNextEntry() throws {
+    let entries = try ArchiveListing.parse(
+      """
+      Path = a
+      Size = 1
+      Host OS = Unix
+      Block = 0
+
+      Path = b
+      Size = 1
+      Host OS = Unix
+      Block = 0
+
+      Path = c
+      Size = 1
+      Host OS = Unix
+      Block = 1
+
+      Path = d
+      Size = 1
+
+      """)
+    XCTAssertEqual(
+      entries.map(\.additionalMetadata),
+      [
+        ["Host OS": "Unix", "Block": "0"], ["Host OS": "Unix", "Block": "0"],
+        ["Host OS": "Unix", "Block": "1"], [:],
+      ])
+  }
+
+  /// Секунды и смена минуты не теряются, хотя календарь вычисляется один раз на минуту.
+  func testDatesMatchDateFormatter() throws {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let texts = [
+      "2026-10-10 12:30:45", "2026-10-10 12:30:07", "2026-10-10 12:31:07", "2026-03-29 02:30:10",
+      "1970-01-01 00:00:59", "1931-05-06 07:08:09", "2026-10-10 12:30:45",
+    ]
+    let text = texts.enumerated().map {
+      "Path = \($0.offset)\nSize = 0\nModified = \($0.element).1234567\n\n"
+    }.joined()
+    XCTAssertEqual(
+      try ArchiveListing.parse(text).map(\.modifiedAt), texts.map { formatter.date(from: $0) })
+    XCTAssertNil(
+      try ArchiveListing.parse("Path = a\nSize = 0\nModified = 2026-13-45 99:00:00\n\n")
+        .first?.modifiedAt)
+  }
+
+  /// Папки без своих записей появляются в дереве; папки идут перед файлами, числа — по значению.
+  func testTreeAddsMissingFoldersAndSortsLikeFinder() throws {
+    let roots = try ArchiveListing.tree(from: [
+      ArchiveEntry(path: "file 10"), ArchiveEntry(path: "file 2"),
+      ArchiveEntry(path: "b/deep/x"), ArchiveEntry(path: "b", isDirectory: true),
+      ArchiveEntry(path: "a", isDirectory: true),
+    ])
+    XCTAssertEqual(roots.map(\.path), ["a", "b", "file 2", "file 10"])
+    XCTAssertEqual(roots[0].children, [])
+    XCTAssertEqual(roots[1].children?.map(\.path), ["b/deep"])
+    XCTAssertEqual(roots[1].children?.first?.entry?.isDirectory, true)
+    XCTAssertEqual(roots[1].children?.first?.children?.map(\.name), ["x"])
+    XCTAssertThrowsError(
+      try ArchiveListing.tree(from: [ArchiveEntry(path: "a"), ArchiveEntry(path: "a/b")]))
+    XCTAssertThrowsError(
+      try ArchiveListing.tree(from: [ArchiveEntry(path: "a/b"), ArchiveEntry(path: "a")]))
+  }
+
+  /// Выбранная папка включает содержимое, а файл с похожим началом имени — нет.
+  func testSelectionMatchesWholePathComponents() throws {
+    let selection = PathSubtrees(["docs", "a/b"])
+    for path in ["docs", "docs/x", "docs/x/y", "a/b", "a/b/c"] {
+      XCTAssertTrue(selection.contains(path), path)
+    }
+    for path in ["docs2", "docs.txt", "a", "a/bc", "x/docs"] {
+      XCTAssertFalse(selection.contains(path), path)
+    }
+    let entries = ["docs/x/1", "docs/2", "other"].map { ArchiveEntry(path: $0) }
+    XCTAssertEqual(
+      try ArchiveSelection.topLevelPaths(["docs/x", "docs", "other"], entries: entries),
+      ["docs", "other"])
+    XCTAssertThrowsError(try ArchiveSelection.topLevelPaths(["doc"], entries: entries))
+  }
 }

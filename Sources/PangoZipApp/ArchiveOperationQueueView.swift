@@ -63,11 +63,7 @@ struct ArchiveOperationQueueView: View {
         Button(L10n.tr("Отмена"), action: model.cancelCurrentOperation)
           .controlSize(.small)
       }
-      if let progress = model.operationProgress {
-        OperationProgressView(progress: progress, isCompact: true).tint(Brand.goldInk)
-      } else {
-        ProgressView().progressViewStyle(.linear).tint(Brand.goldInk)
-      }
+      CurrentOperationProgress(progress: model.progress)
     }
     .padding(12)
     .background(Brand.surface, in: RoundedRectangle(cornerRadius: 12))

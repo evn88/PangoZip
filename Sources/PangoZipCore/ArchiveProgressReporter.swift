@@ -19,20 +19,15 @@ struct ArchiveWorkload: Sendable, Equatable {
     self.files = files
   }
 
-  /// Принимает уже подсчитанные значения закрытого рабочего каталога.
-  private init(bytes: UInt64, files: Int) {
+  /// Принимает уже подсчитанные значения.
+  init(bytes: UInt64, files: Int) {
     self.bytes = bytes
     self.files = files
   }
 
   /// Измеряет готовые копии, поэтому размер совпадает с данными, передаваемыми движку.
   static func measure(_ directory: URL) async throws -> Self {
-    let task = Task.detached(priority: .userInitiated) { try measureBlocking(directory) }
-    return try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
-    }
+    try await BlockingWork.run { try measureBlocking(directory) }
   }
 
   /// Обходит только реальные каталоги и считает ссылку как запись, а не её содержимое.
@@ -138,6 +133,16 @@ actor ArchiveProgressReporter {
         remainingSeconds: estimate.remaining,
         elapsedSeconds: now - started - (paused - pausedAtStart),
         bytesAreEstimated: estimated, isYielding: yielding))
+  }
+
+  /// Весь объём обработан, остались публикация результата и уборка.
+  func reportFinalizing(_ fraction: Double, of workload: ArchiveWorkload?, outputURL: URL? = nil)
+    async
+  {
+    await report(
+      phase: .finalizing, fraction: fraction, processedBytes: workload?.bytes,
+      totalBytes: workload?.bytes, completedFiles: workload?.files, totalFiles: workload?.files,
+      outputURL: outputURL)
   }
 
   /// Переводит проценты команды в общий прогресс и оценку байтов без преждевременных 100% транзакции.

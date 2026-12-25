@@ -279,9 +279,8 @@ final class FinderOperationModel: ObservableObject {
               String(describing: request.urls.count), String(describing: url.lastPathComponent))
           do {
             if request.action == .test {
-              progress = ArchiveProgress(phase: .verifying)
-              beginFeedbackIfNeeded()
-              try await service.testArchive(url, password: suppliedPassword)
+              try await service.testArchive(
+                url, password: suppliedPassword, progress: progressHandler)
             } else {
               let outcome = try await service.extractAndFinish(
                 url, password: suppliedPassword, directory: destination,

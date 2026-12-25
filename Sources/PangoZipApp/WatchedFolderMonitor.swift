@@ -93,10 +93,16 @@ final class WatchedFolderMonitor: ObservableObject {
   private func enqueue(_ jobs: [WatchedFolderJob]) {
     guard !jobs.isEmpty, !isTerminating else { return }
     queue.append(contentsOf: jobs)
-    guard worker == nil else { return }
+    startWorker()
+  }
+
+  private func startWorker() {
+    guard worker == nil, !queue.isEmpty, !isTerminating else { return }
     worker = Task { [weak self] in
       await self?.drain()
       self?.worker = nil
+      // Архив мог появиться, пока очередь уже опустела, а временные файлы ещё убирались.
+      self?.startWorker()
     }
   }
 
@@ -135,35 +141,53 @@ final class WatchedFolderMonitor: ObservableObject {
   }
 }
 
-/// Наблюдение за одной папкой: событие каталога запускает опрос, пока есть файлы в ожидании.
+/// Наблюдение за одной папкой: событие каталога запускает чтение её содержимого, а пока есть
+/// файлы в ожидании, чтение повторяется. Папка читается вне главного потока: в «Загрузках»
+/// бывают тысячи файлов, и их обход был бы заметен как рывок интерфейса.
 @MainActor
-private final class FolderWatch {
+final class FolderWatch {
   let rule: WatchedFolderRule
-  private var tracker: WatchedFolderTracker
+  private let fallbackInterval: TimeInterval
   private let deliver: ([WatchedFolderJob]) -> Void
+  /// nil, пока не прочитан исходный список: файлы из него не считаются новыми.
+  private var tracker: WatchedFolderTracker?
   private var source: DispatchSourceFileSystemObject?
-  private var timer: Timer?
-  private var ticks = 0
+  private var fallback: Timer?
+  private var scan: Task<Void, Never>?
+  private var needsRescan = false
+  private var followUp: Task<Void, Never>?
+  private var isStopped = false
 
-  init(rule: WatchedFolderRule, deliver: @escaping ([WatchedFolderJob]) -> Void) {
+  init(
+    rule: WatchedFolderRule, fallbackInterval: TimeInterval = 10,
+    deliver: @escaping ([WatchedFolderJob]) -> Void
+  ) {
     self.rule = rule
+    self.fallbackInterval = fallbackInterval
     self.deliver = deliver
-    tracker = WatchedFolderTracker(rule: rule, existingNames: [])
   }
 
   func start() {
-    let existing = Set(Self.scan(rule.folderURL).map { $0.url.lastPathComponent })
-    tracker = WatchedFolderTracker(rule: rule, existingNames: existing)
     attachSource()
+    requestScan()
     // Страховочный опрос: каталог могли удалить и создать заново, события тогда теряются.
-    timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-      MainActor.assumeIsolated { self?.tick() }
+    let timer = Timer.scheduledTimer(withTimeInterval: fallbackInterval, repeats: true) {
+      [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        if self.source == nil { self.attachSource() }
+        self.requestScan()
+      }
     }
+    timer.tolerance = fallbackInterval / 5
+    fallback = timer
   }
 
   func stop() {
-    timer?.invalidate()
-    timer = nil
+    isStopped = true
+    fallback?.invalidate()
+    fallback = nil
+    followUp?.cancel()
     source?.cancel()
     source = nil
   }
@@ -175,34 +199,78 @@ private final class FolderWatch {
     guard descriptor >= 0 else { return }
     let watcher = DispatchSource.makeFileSystemObjectSource(
       fileDescriptor: descriptor, eventMask: [.write, .delete, .rename, .link], queue: .main)
-    watcher.setEventHandler { [weak self] in
-      MainActor.assumeIsolated { self?.scanNow() }
+    watcher.setEventHandler { [weak self, weak watcher] in
+      let isGone = watcher.map { !$0.data.isDisjoint(with: [.delete, .rename]) } ?? false
+      MainActor.assumeIsolated {
+        // Открытый дескриптор следит за прежней папкой: на её место могла встать новая.
+        if isGone { self?.attachSource() }
+        self?.requestScan()
+      }
     }
     watcher.setCancelHandler { close(descriptor) }
     watcher.resume()
     source = watcher
   }
 
-  private func tick() {
-    ticks += 1
-    if source == nil { attachSource() }
-    if tracker.hasPending || ticks % 10 == 0 { scanNow() }
+  /// Одновременно идёт одно чтение; события за это время дают ещё одно сразу после него.
+  private func requestScan() {
+    guard !isStopped else { return }
+    guard scan == nil else {
+      needsRescan = true
+      return
+    }
+    let folder = rule.folderURL
+    scan = Task { [weak self] in
+      let files = await Task.detached(priority: .utility) { Self.files(in: folder) }.value
+      self?.accept(files)
+    }
   }
 
-  private func scanNow() {
-    let jobs = tracker.update(
-      files: Self.scan(rule.folderURL), now: Date(),
-      isOwnOutput: { OwnOutputRegistry.shared.contains($0) })
-    deliver(jobs)
+  private func accept(_ files: [WatchedFileSnapshot]?) {
+    scan = nil
+    guard !isStopped else { return }
+    guard let files else {
+      // Недоступная папка (отключённый диск) не равна пустой: иначе после подключения диска
+      // все старые архивы показались бы новыми. Ждём страховочного опроса.
+      needsRescan = false
+      source?.cancel()
+      source = nil
+      return
+    }
+    if var tracker {
+      let jobs = tracker.update(
+        files: files, now: Date(), isOwnOutput: { OwnOutputRegistry.shared.contains($0) })
+      self.tracker = tracker
+      if !jobs.isEmpty { deliver(jobs) }
+    } else {
+      tracker = WatchedFolderTracker(
+        rule: rule, existingNames: Set(files.map { $0.url.lastPathComponent }))
+    }
+    if needsRescan {
+      needsRescan = false
+      requestScan()
+    } else if tracker?.hasPending == true {
+      scheduleFollowUp()
+    }
   }
 
-  /// Читает только обычные файлы верхнего уровня; папка может быть недоступна — тогда список пуст.
-  private static func scan(_ folder: URL) -> [WatchedFileSnapshot] {
+  /// Файл в ожидании проверяется раз в секунду, пока его размер не перестанет меняться.
+  private func scheduleFollowUp() {
+    followUp?.cancel()
+    followUp = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1))
+      guard !Task.isCancelled else { return }
+      self?.requestScan()
+    }
+  }
+
+  /// Читает только обычные файлы верхнего уровня; nil — папка сейчас недоступна.
+  private nonisolated static func files(in folder: URL) -> [WatchedFileSnapshot]? {
     let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
     guard
       let urls = try? FileManager.default.contentsOfDirectory(
         at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
-    else { return [] }
+    else { return nil }
     return urls.compactMap { url in
       guard let values = try? url.resourceValues(forKeys: Set(keys)),
         values.isRegularFile == true

@@ -113,7 +113,7 @@ public enum CloudFiles {
 
   /// Обходит дерево вне исполнителя; каждый путь учитывается один раз, ссылки не раскрываются.
   private static func collect(_ urls: [URL], provider: CloudItemProvider) async throws -> [URL] {
-    let task = Task.detached(priority: .userInitiated) { () throws -> [URL] in
+    try await BlockingWork.run {
       var stack = Array(urls.reversed())
       var seen: Set<String> = []
       var result: [URL] = []
@@ -132,11 +132,6 @@ public enum CloudFiles {
         }
       }
       return result
-    }
-    return try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
     }
   }
 

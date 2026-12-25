@@ -55,7 +55,7 @@ struct EngineProcess: Sendable {
     } else {
       relay = nil
     }
-    let job = Task.detached(priority: priority.taskPriority) {
+    let job = BlockingWork.start(priority: priority.taskPriority) {
       defer { continuation.finish() }
       try self.runBlocking(
         stages: stages, outputURL: outputURL, limit: limit, progress: relay,
@@ -100,6 +100,10 @@ struct EngineProcess: Sendable {
     environment["LC_ALL"] = "en_US.UTF-8"
     var running: [Running] = []
     defer { for item in running { try? item.errors.close() } }
+    // Завершение любого этапа будит цикл сразу: короткие команды не ждут следующего опроса.
+    let wake = DispatchSemaphore(value: 0)
+    let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: 65_536, alignment: 16)
+    defer { buffer.deallocate() }
     do {
       // Process и waitUntilExit используют один поток/run loop; здесь нет async-приостановок.
       var upstream: Pipe?
@@ -110,6 +114,7 @@ struct EngineProcess: Sendable {
         process.currentDirectoryURL = stage.workingDirectory
         process.environment = environment
         process.qualityOfService = priority.qualityOfService
+        process.terminationHandler = { _ in wake.signal() }
         if let upstream {
           process.standardInput = upstream
         } else if let input = stage.input {
@@ -178,7 +183,7 @@ struct EngineProcess: Sendable {
           continue
         }
         if let deadline, Date() >= deadline { throw ArchiveError.timedOut }
-        guard try fileSize(outputURL) <= limit else { throw ArchiveError.outputLimit }
+        guard try fileSize(output) <= limit else { throw ArchiveError.outputLimit }
         if let validateOutput, Date() >= nextValidation {
           let started = Date()
           try validateOutput()
@@ -194,7 +199,7 @@ struct EngineProcess: Sendable {
             changed = monitor.record(reading, processors: processors)
           }
         }
-        var updates = drain(&running)
+        var updates = drain(&running, buffer)
         // Смена состояния публикуется сразу: без процессора движок может долго молчать.
         if updates.isEmpty, changed, let lastUpdate { updates = [lastUpdate] }
         for var update in updates {
@@ -202,13 +207,13 @@ struct EngineProcess: Sendable {
           lastUpdate = update
           progress?(update)
         }
-        Thread.sleep(forTimeInterval: 0.03)
+        _ = wake.wait(timeout: .now() + .milliseconds(30))
       }
       for item in running { item.process.waitUntilExit() }
-      for update in drain(&running, finishing: true) { progress?(update) }
+      for update in drain(&running, buffer, finishing: true) { progress?(update) }
       try Task.checkCancellation()
       try validateOutput?()
-      guard try fileSize(outputURL) <= limit else { throw ArchiveError.outputLimit }
+      guard try fileSize(output) <= limit else { throw ArchiveError.outputLimit }
     } catch {
       for item in running { stop(item.process) }
       throw error
@@ -239,18 +244,17 @@ struct EngineProcess: Sendable {
   }
 
   /// Вычитывает накопившийся stderr всех этапов; возвращает прогресс первого этапа.
-  private func drain(_ running: inout [Running], finishing: Bool = false)
-    -> [EngineProgressUpdate]
-  {
+  private func drain(
+    _ running: inout [Running], _ buffer: UnsafeMutableRawBufferPointer, finishing: Bool = false
+  ) -> [EngineProgressUpdate] {
     var published: [EngineProgressUpdate] = []
-    var buffer = [UInt8](repeating: 0, count: 65_536)
     for index in running.indices where !running[index].drained {
       let descriptor = running[index].errors.fileDescriptor
       var updates: [EngineProgressUpdate] = []
       while true {
-        let count = buffer.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+        let count = read(descriptor, buffer.baseAddress, buffer.count)
         if count > 0 {
-          updates += running[index].parser.consume(Data(buffer[0..<count]))
+          updates += running[index].parser.consume(Data(buffer[..<count]))
         } else if count == 0 {
           running[index].drained = true
           break
@@ -265,10 +269,13 @@ struct EngineProcess: Sendable {
     return published
   }
 
-  /// Читает размер файла для контроля объёма вывода; отсутствующий размер считает нулевым.
-  private func fileSize(_ url: URL) throws -> UInt64 {
-    (try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value
-      ?? 0
+  /// Размер уже открытого файла вывода: контроль объёма не ищет файл по пути при каждом опросе.
+  private func fileSize(_ output: FileHandle) throws -> UInt64 {
+    var status = stat()
+    guard fstat(output.fileDescriptor, &status) == 0 else {
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+    return UInt64(max(0, status.st_size))
   }
 
   /// Даёт процессу завершиться после SIGTERM, затем принудительно останавливает и ожидает выход.

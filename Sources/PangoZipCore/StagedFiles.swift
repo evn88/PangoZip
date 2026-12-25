@@ -25,22 +25,29 @@ struct FileFingerprint: Equatable, Sendable {
 
 enum StagedFiles {
   /// Копирует вне исполнителя actor; отмена передаётся копированию и ожидает его завершения.
-  static func copy(_ source: URL, to destination: URL, skippingSystemFiles: Bool = false)
-    async throws
-  {
-    let task = Task.detached(priority: .userInitiated) {
-      try copyBlocking(source, to: destination, skippingSystemFiles: skippingSystemFiles)
+  /// `cloning` разрешает вместо копии мгновенный клон APFS, который не занимает места на диске.
+  static func copy(
+    _ source: URL, to destination: URL, skippingSystemFiles: Bool = false, cloning: Bool = false
+  ) async throws {
+    try await BlockingWork.run {
+      try copyBlocking(
+        source, to: destination, skippingSystemFiles: skippingSystemFiles, cloning: cloning)
     }
-    try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
+  }
+
+  /// Клон обычного файла: другой том или файловая система без клонов дают false.
+  static func clone(_ source: URL, to destination: URL) -> Bool {
+    guard clonefile(source.path, destination.path, UInt32(CLONE_NOFOLLOW)) == 0 else {
+      return false
     }
+    // Клон наследует блокировку файла в Finder, и временную папку не удалось бы убрать.
+    _ = lchflags(destination.path, 0)
+    return true
   }
 
   /// Не следует исходным ссылкам; проверяет стабильность обычных файлов и сохраняет их атрибуты.
   private static func copyBlocking(
-    _ source: URL, to destination: URL, skippingSystemFiles: Bool
+    _ source: URL, to destination: URL, skippingSystemFiles: Bool, cloning: Bool
   ) throws {
     try Task.checkCancellation()
     let manager = FileManager.default
@@ -62,27 +69,20 @@ enum StagedFiles {
     } else if type == .typeDirectory {
       try manager.createDirectory(
         at: destination, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-      for child in try manager.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
-        if skippingSystemFiles, SystemFiles.isSystemName(child.lastPathComponent) { continue }
-        try ArchiveListing.validatePath(child.lastPathComponent)
+      for child in try DirectoryNames.list(source.path) {
+        if skippingSystemFiles, SystemFiles.isSystemName(child) { continue }
+        try ArchiveListing.validatePath(child)
         try copyBlocking(
-          child, to: destination.appendingPathComponent(child.lastPathComponent),
-          skippingSystemFiles: skippingSystemFiles)
+          source.appendingPathComponent(child), to: destination.appendingPathComponent(child),
+          skippingSystemFiles: skippingSystemFiles, cloning: cloning)
       }
-    } else {
+    } else if !cloning || !clone(source, to: destination) {
       let before = try FileFingerprint(source)
-      _ = manager.createFile(
-        atPath: destination.path, contents: nil, attributes: [.posixPermissions: 0o600])
-      let input = try FileHandle(forReadingFrom: source)
-      let output = try FileHandle(forWritingTo: destination)
-      defer {
-        try? input.close()
-        try? output.close()
-      }
-      while let data = try input.read(upToCount: 256 * 1024), !data.isEmpty {
-        try Task.checkCancellation()
-        try output.write(contentsOf: data)
-      }
+      let input = try FileBlocks.openForReading(source)
+      defer { Darwin.close(input) }
+      let output = try FileBlocks.create(destination)
+      defer { Darwin.close(output) }
+      try FileBlocks.read(input) { try FileBlocks.write($0, to: output) }
       guard try before == FileFingerprint(source) else { throw ArchiveError.editedFileChanged }
       try Quarantine.copy(from: source, to: destination)
     }

@@ -63,6 +63,11 @@ enum ArchivePreferences {
     let defaults = UserDefaults(suiteName: "app.pangozip.desktop") ?? .standard
     return defaults.object(forKey: "excludeSystemFiles") as? Bool ?? true
   }
+
+  /// Те же файлы по умолчанию не видны в списке открытого архива.
+  static var hidesSystemFiles: Bool {
+    UserDefaults.standard.object(forKey: "hideSystemFiles") as? Bool ?? true
+  }
 }
 
 struct ArchiveSettingsView: View {

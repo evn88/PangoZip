@@ -19,15 +19,9 @@ public actor QuickLookArchiveService {
     guard url.isFileURL else { throw ArchiveError.invalidArchive }
     let fingerprint = try FileFingerprint(url)
     guard fingerprint.type == .typeRegular else { throw ArchiveError.invalidArchive }
-    let task = Task.detached(priority: .userInitiated) {
-      try QuickLookReader(url: url, password: password).scan()
+    let listing = try await BlockingWork.run {
+      try QuickLookReader(url: url, password: password, timeLimit: 120).scan()
     }
-    let listing = try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
-    }
-    try Task.checkCancellation()
     guard try fingerprint == FileFingerprint(url) else { throw ArchiveError.archiveChanged }
     let session = ArchiveSession(
       id: UUID(), url: url, entries: listing.entries,
@@ -68,17 +62,11 @@ public actor QuickLookArchiveService {
     let transaction = try workspace.transactionDirectory(nextTo: destination)
     defer { try? workspace.removeTransaction(transaction) }
     let output = transaction.appendingPathComponent("contents")
-    let task = Task.detached(priority: .userInitiated) {
+    try await BlockingWork.run {
       let listing = try QuickLookReader(url: session.url, password: password).scan(
         output: output, selectedPath: path, isDirectory: isDirectory)
       guard listing.entries == state.session.entries else { throw ArchiveError.archiveChanged }
     }
-    try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
-    }
-    try Task.checkCancellation()
     guard try state.fingerprint == FileFingerprint(session.url) else {
       throw ArchiveError.archiveChanged
     }
@@ -95,10 +83,13 @@ private struct QuickLookListing: Sendable {
 private final class QuickLookInput {
   let descriptor: Int32
   let buffer = UnsafeMutableRawPointer.allocate(byteCount: 65_536, alignment: 16)
-  let deadline = Date().addingTimeInterval(120)
+  /// Предел времени есть только у чтения списка: оно запускается само при просмотре файла.
+  /// Распаковку запускает пользователь, и длится она столько, сколько нужно архиву.
+  let deadline: Date?
   var error: Error?
 
-  init(_ url: URL) throws {
+  init(_ url: URL, timeLimit: TimeInterval?) throws {
+    deadline = timeLimit.map { Date().addingTimeInterval($0) }
     descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
     guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
   }
@@ -110,7 +101,7 @@ private final class QuickLookInput {
 
   func check() throws {
     try Task.checkCancellation()
-    guard Date() < deadline else { throw ArchiveError.timedOut }
+    if let deadline, Date() >= deadline { throw ArchiveError.timedOut }
   }
 
   // Проверки внутри C-callback ограничивают также декомпрессию пропускаемых записей.
@@ -131,9 +122,9 @@ private final class QuickLookReader {
   private let url: URL
   private let maximumBytes: UInt64 = 100 * 1024 * 1024 * 1024
 
-  init(url: URL, password: String) throws {
+  init(url: URL, password: String, timeLimit: TimeInterval? = nil) throws {
     self.url = url
-    input = try QuickLookInput(url)
+    input = try QuickLookInput(url, timeLimit: timeLimit)
     guard let archive = archive_read_new() else { throw ArchiveError.invalidArchive }
     self.archive = archive
     // Только встроенные фильтры: fallback на внешнюю программу недопустим в Quick Look.

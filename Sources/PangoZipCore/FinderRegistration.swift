@@ -129,7 +129,7 @@ public enum FinderRegistration {
     executor: @escaping @Sendable (URL, Bool) throws -> Int32
   ) async throws {
     try Task.checkCancellation()
-    let task = Task.detached(priority: .utility) {
+    try await BlockingWork.run(priority: .utility) {
       for url in [plan.applicationURL, plan.workerURL, plan.extensionURL] + plan.quickActionURLs {
         try Task.checkCancellation()
         let status = try executor(url, true)
@@ -137,12 +137,6 @@ public enum FinderRegistration {
           throw FinderRegistrationError.registrationFailed(url, status)
         }
       }
-      try Task.checkCancellation()
-    }
-    try await withTaskCancellationHandler {
-      try await task.value
-    } onCancel: {
-      task.cancel()
     }
   }
 }

@@ -7,8 +7,6 @@ import UniformTypeIdentifiers
 struct ArchiveOutlineView: NSViewRepresentable {
   @ObservedObject var model: ArchiveBrowserModel
   @ObservedObject var columnSettings: ArchiveColumnSettings = .shared
-  @AppStorage("hideSystemFiles") private var hidesSystemFiles = true
-  var roots: [ArchiveNode] { model.visibleRoots(hidingSystemFiles: hidesSystemFiles) }
   var sessionID: UUID? { model.session?.id }
   var selectedPaths: Set<String> {
     get { model.selectedPaths }
@@ -71,22 +69,18 @@ struct ArchiveOutlineView: NSViewRepresentable {
 
   @MainActor
   final class Coordinator: NSObject, NSOutlineViewDataSource, NSOutlineViewDelegate {
-    private final class Item {
-      let node: ArchiveNode
-      let children: [Item]
-      /// Создаёт устойчивые объекты для AppKit из неизменяемого дерева архива.
-      init(_ node: ArchiveNode) {
-        self.node = node
-        children = (node.children ?? []).map(Item.init)
-      }
-    }
+    private typealias Item = ArchiveOutlineItem
     var parent: ArchiveOutlineView
     weak var outline: NSOutlineView?
-    private var items: [Item] = []
-    private var byPath: [String: Item] = [:]
-    private var previousRoots: [ArchiveNode] = []
+    private let formatter = ArchiveCellFormatter()
+    private var root = Item(roots: [])
+    private var shownRevision = 0
+    private var shownFilter: ArchiveListFilter?
     private var previousSessionID: UUID?
     private var previousDetailsRevision = -1
+    private var shownColumns: Set<ArchiveColumn>?
+    /// Выделение, которое уже показывает таблица; nil — его нужно восстановить заново.
+    private var shownSelection: Set<String>? = []
     private var expandedPaths: Set<String> = []
     private var updating = false
     private var dragID: UUID?
@@ -95,12 +89,6 @@ struct ArchiveOutlineView: NSViewRepresentable {
     private var dragSelection: Set<String> = []
     /// До этого момента строки только что открытого архива проявляются каскадом.
     private var cascadeDeadline: CFTimeInterval = 0
-    private static let dateFormatter: DateFormatter = {
-      let formatter = DateFormatter()
-      formatter.dateStyle = .short
-      formatter.timeStyle = .short
-      return formatter
-    }()
 
     /// Сохраняет представление, которое будет заменяться при обновлениях SwiftUI.
     init(_ parent: ArchiveOutlineView) { self.parent = parent }
@@ -159,6 +147,8 @@ struct ArchiveOutlineView: NSViewRepresentable {
         }
       }
       if changed || fittedWidth == nil { fitNameColumn() }
+      guard shownColumns != parent.columnSettings.visibleColumns else { return }
+      shownColumns = parent.columnSettings.visibleColumns
       let menu = NSMenu()
       menu.autoenablesItems = false
       for column in ArchiveColumn.allCases {
@@ -191,7 +181,8 @@ struct ArchiveOutlineView: NSViewRepresentable {
       applyColumnVisibility()
     }
 
-    /// Восстанавливает раскрытие и выделение без обратной записи промежуточных событий AppKit.
+    /// Приводит таблицу к состоянию модели. Модель публикует любое изменение, поэтому каждая часть
+    /// таблицы обновляется, только когда изменилась она сама.
     func update(_ newParent: ArchiveOutlineView) {
       parent = newParent
       guard let outline else { return }
@@ -199,56 +190,73 @@ struct ArchiveOutlineView: NSViewRepresentable {
       applyColumnVisibility()
       updating = true
       defer { updating = false }
-      if previousRoots != parent.roots || previousSessionID != parent.sessionID {
-        if previousSessionID != parent.sessionID {
-          expandedPaths.removeAll()
-          if parent.sessionID != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            cascadeDeadline = CACurrentMediaTime() + 0.3
-          }
-          // Новый архив сразу готов к управлению с клавиатуры: фокус в списке, а не на панели.
-          DispatchQueue.main.async { [weak outline] in
-            guard let outline else { return }
-            outline.window?.makeFirstResponder(outline)
-          }
-        }
-        previousSessionID = parent.sessionID
-        previousRoots = parent.roots
-        items = parent.roots.map(Item.init)
-        byPath.removeAll()
-        /// Индексирует также скрытые дочерние узлы для восстановления выделения по пути.
-        func index(_ items: [Item]) {
-          for item in items {
-            byPath[item.node.path] = item
-            index(item.children)
-          }
-        }
-        index(items)
-        outline.reloadData()
-        /// Раскрывает только ранее сохранённые пути и затем обходит их дочерние узлы.
-        func restore(_ items: [Item]) {
-          for item in items where expandedPaths.contains(item.node.path) {
-            outline.expandItem(item)
-            restore(item.children)
-          }
-        }
-        restore(items)
+      let isNewSession = previousSessionID != parent.sessionID
+      if isNewSession { sessionChanged(in: outline) }
+      if isNewSession || shownRevision != parent.model.visibleContents.revision {
+        reloadRows(in: outline)
       }
+      if previousDetailsRevision != parent.model.itemDetailsRevision {
+        previousDetailsRevision = parent.model.itemDetailsRevision
+        reloadCalculatedColumns(in: outline)
+      }
+      if shownSelection != parent.selectedPaths { restoreSelection(in: outline) }
+    }
+
+    private func sessionChanged(in outline: NSOutlineView) {
+      previousSessionID = parent.sessionID
+      expandedPaths.removeAll()
+      shownFilter = nil
+      if parent.sessionID != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        cascadeDeadline = CACurrentMediaTime() + 0.3
+      }
+      // Новый архив сразу готов к управлению с клавиатуры: фокус в списке, а не на панели.
+      DispatchQueue.main.async { [weak outline] in
+        guard let outline else { return }
+        outline.window?.makeFirstResponder(outline)
+      }
+    }
+
+    /// Заменяет строки и раскрывает те же папки, что были раскрыты до замены.
+    private func reloadRows(in outline: NSOutlineView) {
+      let contents = parent.model.visibleContents
+      // После изменения архива список остаётся на том же месте, а не прыгает к началу.
+      let position =
+        shownFilter == contents.filter
+        ? outline.enclosingScrollView?.contentView.bounds.origin : nil
+      shownRevision = contents.revision
+      shownFilter = contents.filter
+      root = Item(roots: contents.roots)
+      shownSelection = nil
+      outline.reloadData()
+      func restore(_ items: [Item]) {
+        for item in items where item.hasChildren && expandedPaths.contains(item.node.path) {
+          outline.expandItem(item)
+          restore(item.children)
+        }
+      }
+      if !expandedPaths.isEmpty { restore(root.children) }
+      if let position { outline.scroll(position) }
+    }
+
+    /// Подсчёт содержимого папок закончился или начался заново.
+    private func reloadCalculatedColumns(in outline: NSOutlineView) {
+      let columns = outline.tableColumns.indices.filter {
+        ArchiveColumn(rawValue: outline.tableColumns[$0].identifier.rawValue)
+          .map { ArchiveCellFormatter.calculatedColumns.contains($0) } == true
+      }
+      outline.reloadData(
+        forRowIndexes: IndexSet(integersIn: 0..<outline.numberOfRows),
+        columnIndexes: IndexSet(columns))
+    }
+
+    private func restoreSelection(in outline: NSOutlineView) {
+      shownSelection = parent.selectedPaths
       let rows = IndexSet(
         parent.selectedPaths.compactMap { path in
-          guard let item = byPath[path] else { return nil }
+          guard let item = root.descendant(at: path) else { return nil }
           let row = outline.row(forItem: item)
           return row >= 0 ? row : nil
         })
-      if previousDetailsRevision != parent.model.itemDetailsRevision {
-        previousDetailsRevision = parent.model.itemDetailsRevision
-        let columns = IndexSet(
-          outline.tableColumns.indices.filter {
-            ["size", "compression", "fileCount", "folderCount"].contains(
-              outline.tableColumns[$0].identifier.rawValue)
-          })
-        outline.reloadData(
-          forRowIndexes: IndexSet(integersIn: 0..<outline.numberOfRows), columnIndexes: columns)
-      }
       if outline.selectedRowIndexes != rows {
         outline.selectRowIndexes(rows, byExtendingSelection: false)
       }
@@ -256,28 +264,32 @@ struct ArchiveOutlineView: NSViewRepresentable {
 
     /// Для корня использует общее дерево, для строки — её непосредственных потомков.
     func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-      (item as? Item)?.children.count ?? items.count
+      (item as? Item ?? root).node.children?.count ?? 0
     }
     /// Возвращает объект из того же дерева, по которому AppKit запросил число строк.
     func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-      ((item as? Item)?.children ?? items)[index]
+      (item as? Item ?? root).children[index]
     }
     /// Виртуальная папка раскрывается только при наличии видимых дочерних записей.
     func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
-      !(item as! Item).children.isEmpty
+      (item as? Item)?.hasChildren == true
     }
     /// Не переносит в модель промежуточное выделение при программном обновлении таблицы.
     func outlineViewSelectionDidChange(_ notification: Notification) {
       guard !updating, let outline else { return }
-      parent.selectedPaths = Set(
+      let selection = Set(
         outline.selectedRowIndexes.compactMap {
           (outline.item(atRow: $0) as? Item)?.node.path
         })
+      shownSelection = selection
+      parent.selectedPaths = selection
     }
     /// Сохраняет путь вместо объекта строки, чтобы пережить замену дерева.
     func outlineViewItemDidExpand(_ notification: Notification) {
       guard !updating, let item = notification.userInfo?["NSObject"] as? Item else { return }
       expandedPaths.insert(item.node.path)
+      // Внутри могли оказаться выделенные строки, которых до раскрытия в таблице не было.
+      shownSelection = nil
     }
     /// Удаляет только путь свёрнутой папки, сохраняя раскрытие вложенных папок на будущее.
     func outlineViewItemDidCollapse(_ notification: Notification) {
@@ -289,7 +301,7 @@ struct ArchiveOutlineView: NSViewRepresentable {
       guard sender.clickedRow >= 0, let item = sender.item(atRow: sender.clickedRow) as? Item else {
         return
       }
-      if item.node.entry?.isDirectory == true || !item.children.isEmpty {
+      if item.isFolder {
         if sender.isItemExpanded(item) {
           sender.collapseItem(item)
         } else {
@@ -335,99 +347,32 @@ struct ArchiveOutlineView: NSViewRepresentable {
       let id = column.identifier
       let cell =
         outlineView.makeView(withIdentifier: id, owner: self) as? NSTableCellView ?? makeCell(id)
-      let entry = item.node.entry
-      let isFolder = entry?.isDirectory == true || !item.children.isEmpty || entry == nil
-      let value: String
-      switch id.rawValue {
-      case "name": value = item.node.name
-      case "size":
-        value =
-          (isFolder ? parent.model.itemDetailsByPath[item.node.path]?.size : entry?.size).map {
-            ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file)
-          } ?? (isFolder && parent.model.areFolderDetailsLoading ? "…" : "—")
-      case "compression":
-        let details =
-          isFolder
-          ? parent.model.itemDetailsByPath[item.node.path]
-          : entry.map { ArchiveItemDetails(entry: $0) }
-        // Для сплошного 7z доля файла в общем блоке оценочная, поэтому со знаком «≈».
-        let approximate = details?.isPackedSizeEstimated == true ? "≈ " : ""
-        value =
-          details?.compressionSavings.map {
-            approximate + ($0 / 100).formatted(.percent.precision(.fractionLength(0...1)))
-          } ?? (isFolder && parent.model.areFolderDetailsLoading ? "…" : "—")
-      case "packed":
-        let details = entry.map { ArchiveItemDetails(entry: $0) }
-        let approximate = details?.isPackedSizeEstimated == true ? "≈ " : ""
-        value =
-          isFolder
-          ? "—"
-          : details?.packedSize.map {
-            approximate
-              + ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file)
-          } ?? "—"
-      case "kind":
-        let extensionName = (item.node.name as NSString).pathExtension
-        value =
-          isFolder
-          ? L10n.tr("Папка")
-          : UTType(filenameExtension: extensionName)?.localizedDescription
-            ?? (extensionName.isEmpty ? L10n.tr("Файл") : extensionName.uppercased())
-      case "modified": value = entry?.modifiedAt.map(Self.dateFormatter.string(from:)) ?? "—"
-      case "method": value = isFolder ? "—" : entry?.method ?? "—"
-      case "created": value = entry?.createdAt.map(Self.dateFormatter.string(from:)) ?? "—"
-      case "permissions": value = entry?.permissions ?? "—"
-      case "owner": value = entry?.owner ?? "—"
-      case "group": value = entry?.group ?? "—"
-      case "encrypted": value = entry.map { $0.isEncrypted ? L10n.tr("Да") : L10n.tr("Нет") } ?? "—"
-      case "checksum": value = entry?.checksum ?? "—"
-      case "path": value = item.node.path
-      case "specialFile":
-        value = entry.map { $0.isSymbolicLink ? L10n.tr("Да") : L10n.tr("Нет") } ?? "—"
-      case "fileCount", "folderCount":
-        if isFolder {
-          let details = parent.model.itemDetailsByPath[item.node.path]
-          value =
-            details.map {
-              (id.rawValue == "fileCount" ? $0.fileCount : $0.folderCount).formatted()
-            } ?? (parent.model.areFolderDetailsLoading ? "…" : "—")
-        } else {
-          value = "—"
+      guard let definition = ArchiveColumn(rawValue: id.rawValue) else { return cell }
+      let model = parent.model
+      let isFolder = item.isFolder
+      let details =
+        isFolder
+        ? model.itemDetailsByPath[item.node.path]
+        : item.node.entry.map(ArchiveItemDetails.init(entry:))
+      let text = formatter.text(
+        for: definition, node: item.node, isFolder: isFolder, details: details,
+        isCalculating: model.areFolderDetailsLoading)
+      if cell.textField?.stringValue != text { cell.textField?.stringValue = text }
+      (cell as? CompressionCellView)?.savings = details?.compressionSavings.map {
+        max(0, min(1, $0 / 100))
+      }
+      cell.toolTip =
+        switch definition {
+        case .name: item.node.path
+        case .fileCount, .folderCount:
+          isFolder && model.areFolderDetailsLoading
+            ? L10n.tr("Подсчитываем содержимое папок…") : text
+        case .size, .compression:
+          isFolder && model.areFolderDetailsLoading ? L10n.tr("Подсчитываем размеры папок…") : text
+        default: text
         }
-      case "otherMetadata":
-        let knownFields = Set(ArchiveColumn.allCases.compactMap(\.metadataKey))
-        let metadata = (entry?.additionalMetadata ?? [:]).filter {
-          !knownFields.contains($0.key)
-        }.sorted { $0.key < $1.key }
-        value =
-          metadata.isEmpty ? "—" : metadata.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-      default:
-        value =
-          ArchiveColumn(rawValue: id.rawValue)?.metadataKey.flatMap {
-            entry?.additionalMetadata[$0]
-          } ?? "—"
-      }
-      cell.textField?.stringValue = value.isEmpty ? "—" : value
-      if let compression = cell as? CompressionCellView {
-        let details =
-          isFolder
-          ? parent.model.itemDetailsByPath[item.node.path]
-          : entry.map { ArchiveItemDetails(entry: $0) }
-        compression.savings = details?.compressionSavings.map { max(0, min(1, $0 / 100)) }
-      }
-      if isFolder && parent.model.areFolderDetailsLoading
-        && ["size", "compression", "fileCount", "folderCount"].contains(id.rawValue)
-      {
-        cell.toolTip =
-          ["fileCount", "folderCount"].contains(id.rawValue)
-          ? L10n.tr("Подсчитываем содержимое папок…") : L10n.tr("Подсчитываем размеры папок…")
-      } else {
-        cell.toolTip = id.rawValue == "name" ? item.node.path : value
-      }
-      if id.rawValue == "name" {
-        cell.imageView?.image = NSImage(
-          systemSymbolName: isFolder ? "folder.fill" : "doc",
-          accessibilityDescription: isFolder ? L10n.tr("Папка") : L10n.tr("Файл"))
+      if definition == .name {
+        cell.imageView?.image = isFolder ? formatter.folderImage : formatter.fileImage
         cell.imageView?.contentTintColor = isFolder ? Brand.goldNS : .secondaryLabelColor
       }
       return cell
@@ -470,7 +415,7 @@ struct ArchiveOutlineView: NSViewRepresentable {
           enabled: model.canAct)
         menu.addItem(.separator())
         if row >= 0, model.selectedPaths.count == 1, let item = outline.item(atRow: row) as? Item,
-          !item.children.isEmpty
+          item.hasChildren
         {
           add(
             outline.isItemExpanded(item) ? L10n.tr("Свернуть папку") : L10n.tr("Раскрыть папку"),
@@ -512,9 +457,9 @@ struct ArchiveOutlineView: NSViewRepresentable {
     @objc private func deleteFiles() { parent.model.deleteSelected() }
     /// Находит папку по пути, чтобы не использовать объект прежнего дерева.
     @objc private func toggleFolder() {
-      guard let outline, let path = parent.model.selectedPath, let item = byPath[path] else {
-        return
-      }
+      guard let outline, let path = parent.model.selectedPath,
+        let item = root.descendant(at: path)
+      else { return }
       if outline.isItemExpanded(item) {
         outline.collapseItem(item)
       } else {
@@ -606,7 +551,7 @@ struct ArchiveOutlineView: NSViewRepresentable {
       guard let item = item as? Item else { return nil }
       if item.node.entry?.isDirectory == true || item.node.entry == nil { return item }
       let parentPath = item.node.path.split(separator: "/").dropLast().joined(separator: "/")
-      return byPath[parentPath]
+      return root.descendant(at: parentPath)
     }
 
     /// Оставляет текст штатному NSTextField, чтобы сохранить выделение и доступность AppKit.

@@ -210,8 +210,10 @@ final class SmartExtractionTests: XCTestCase, @unchecked Sendable {
 
   /// Настройки по умолчанию и чтение из UserDefaults.
   func testPreferencesDefaultsAndLoading() throws {
-    let suite = "pangozip-test-" + UUID().uuidString
+    // Имя постоянное: macOS оставляет от каждого домена пустой файл в папке настроек.
+    let suite = "pangozip-test-preferences"
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.removePersistentDomain(forName: suite)
     defer { defaults.removePersistentDomain(forName: suite) }
     XCTAssertEqual(
       ExtractionPreferences.load(from: defaults),
